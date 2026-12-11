@@ -1,6 +1,7 @@
 import { clampPrefix, clampWindow } from "./truncate.js";
 import type { Config, CoreMessage } from "./types.js";
 import { SUMMARY_HEADER, isRenderedSummaryMessage } from "./prune.js";
+import { hasGoogleThoughtSignature } from "./turn-integrity.js";
 import { isRetrievedMessage } from "./ccr.js";
 
 export interface TruncateOptions {
@@ -78,6 +79,7 @@ export function truncateLargeToolOutputs(
         (m) =>
           m.contentType === "text" &&
           (m.role === "user" || m.role === "assistant") &&
+          !(m.role === "assistant" && hasGoogleThoughtSignature(m)) &&
           !isRenderedSummaryMessage(m) &&
           !isRetrievedMessage(m) &&
           !m.text?.startsWith(SUMMARY_HEADER),

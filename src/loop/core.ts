@@ -1555,9 +1555,23 @@ export async function* runCompressLoop(
                         coreMessages.push(redactedMsg);
                     }
                 }
+                const roundPartSignature =
+                    ctx.protocol === "google"
+                        ? roundParts.reduce<string | undefined>((found, part) => {
+                            if (found) return found;
+                            if (part.kind === "reasoning" || part.kind === "standalone_signature") {
+                                return typeof part.signature === "string" && part.signature.length > 0 ? part.signature : undefined;
+                            }
+                            if (part.kind === "text") {
+                                const s = part.rawGooglePart?.thoughtSignature;
+                                return typeof s === "string" && s.length > 0 ? s : undefined;
+                            }
+                            return undefined;
+                        }, undefined)
+                        : undefined;
                 const roundProxySignature =
                     ctx.protocol === "google"
-                        ? proxyResults.find((p) => typeof p.signature === "string" && p.signature.length > 0)?.signature
+                        ? (proxyResults.find((p) => typeof p.signature === "string" && p.signature.length > 0)?.signature ?? roundPartSignature)
                         : undefined;
                 for (const pr of proxyResults) {
                     if (functionCallIds.has(pr.callId)) {

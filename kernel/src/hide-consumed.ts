@@ -2,6 +2,7 @@ import { clampPrefix } from "./truncate.js";
 import { BLOCKED_REF } from "./refs.js";
 import { COMPRESS_TOOL_NAME } from "./compress-tools.js";
 import { parseCompressArgs } from "./parse-compress-input.js";
+import { hasGoogleThoughtSignature } from "./turn-integrity.js";
 import type { CompressionState, CoreMessage } from "./types.js";
 
 // Orphaned compress calls (no matching block — failed attempts, or historical
@@ -244,26 +245,39 @@ function compactCompressText(text: string | undefined): string | null {
 // reads the media sidecars, so the kernel stays free of a src/wire/ import.
 function isSignatureAnchorAt(
   messages: CoreMessage[],
+  infos: ReadonlyArray<{ isCompressCall: boolean }>,
   i: number,
+  hiddenCallIds: ReadonlySet<string>,
 ): boolean {
-  // Not the first of its consecutive tool-call group: an earlier call already
-  // fronts the group, so hiding this one cannot orphan the leading signature.
-  if (i > 0 && messages[i - 1]!.contentType === "tool-call") return false;
   const m = messages[i]! as CoreMessage & {
-    googleThoughtSignature?: string;
     thinkingSignature?: string;
   };
   const signed =
-    (typeof m.googleThoughtSignature === "string" &&
-      m.googleThoughtSignature.length > 0) ||
-    (typeof m.thinkingSignature === "string" &&
-      m.thinkingSignature.length > 0);
+    hasGoogleThoughtSignature(m) ||
+    (typeof m.thinkingSignature === "string" && m.thinkingSignature.length > 0);
   if (!signed) return false;
-  // A sibling tool-call follows: with none, the group is empty after the hide
-  // and there is nothing to orphan (a standalone compress exchange still hides).
-  return (
-    i + 1 < messages.length && messages[i + 1]!.contentType === "tool-call"
-  );
+  const isHiddenCallAt = (idx: number): boolean => {
+    const callId = messages[idx]!.toolCallId;
+    if (infos[idx]?.isCompressCall && !callId) return true;
+    return callId !== undefined && hiddenCallIds.has(callId);
+  };
+  // Walk backwards across consecutive tool-calls: an earlier SURVIVING
+  // (non-hidden) call already fronts the group, so hiding this one cannot
+  // orphan the leading signature.
+  for (let p = i - 1; p >= 0 && messages[p]!.contentType === "tool-call"; p--) {
+    if (!isHiddenCallAt(p)) return false;
+  }
+  // A surviving sibling tool-call follows: with none, the group is empty after
+  // the hide and there is nothing to orphan (standalone/all-hidden exchanges
+  // still hide).
+  for (
+    let n = i + 1;
+    n < messages.length && messages[n]!.contentType === "tool-call";
+    n++
+  ) {
+    if (!isHiddenCallAt(n)) return true;
+  }
+  return false;
 }
 
 // #8153: the LINE FORM is the current compress contract ("m00150–m0220 topic\n
@@ -452,9 +466,11 @@ export function hideConsumedCompressCalls(
     const message = messages[i]!;
     if (message.contentType !== "tool-call" || !message.toolCallId) continue;
     if (!hiddenCallIds.has(message.toolCallId)) continue;
-    if (!isSignatureAnchorAt(messages, i)) continue;
+    if (!isSignatureAnchorAt(messages, infos, i, hiddenCallIds)) continue;
     hiddenCallIds.delete(message.toolCallId);
     keepCallIds.add(message.toolCallId);
+    const sweptIdx = newlySweptCallIds.indexOf(message.toolCallId);
+    if (sweptIdx >= 0) newlySweptCallIds.splice(sweptIdx, 1);
   }
 
   const fateByCallId = new Map<string, Fate>();
@@ -579,12 +595,10 @@ export function hideConsumedCompressCalls(
       // (same posture as #8124's anchor-keep: signed calls are not the
       // place to burn cache bytes).
       const signed = message as CoreMessage & {
-        googleThoughtSignature?: string;
         thinkingSignature?: string;
       };
       if (
-        (typeof signed.googleThoughtSignature === "string" &&
-          signed.googleThoughtSignature.length > 0) ||
+        hasGoogleThoughtSignature(message) ||
         (typeof signed.thinkingSignature === "string" &&
           signed.thinkingSignature.length > 0)
       )

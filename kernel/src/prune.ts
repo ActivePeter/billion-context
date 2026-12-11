@@ -1,4 +1,5 @@
 import { activeBlocks, coveredMessageIds } from "./state.js";
+import { computeGoogleSignatureWithdrawals } from "./turn-integrity.js";
 import type { CompressionState, CoreMessage } from "./types.js";
 
 export const SUMMARY_HEADER = "[Compressed conversation section]";
@@ -227,6 +228,39 @@ export function prune(
     inject ? state.blocks.map((block) => summaryMessageId(block.blockId)) : [],
   );
 
+  const seqIntervals = coveredSeqIntervals(state);
+  let firstUserPinEnd = firstUserIndex + 1;
+  if (firstUserIndex >= 0) {
+    const firstWire = wireIndexOf(messages[firstUserIndex]!);
+    if (firstWire !== undefined) {
+      while (
+        firstUserPinEnd < messages.length &&
+        messages[firstUserPinEnd]!.role === "user" &&
+        wireIndexOf(messages[firstUserPinEnd]!) === firstWire
+      ) {
+        firstUserPinEnd++;
+      }
+    }
+  }
+  const hiddenIndices = new Set<number>();
+  for (let i = 0; i < messages.length; i++) {
+    if (firstUserIndex >= 0 && i >= firstUserIndex && i < firstUserPinEnd) {
+      continue;
+    }
+    const m = messages[i]!;
+    if (
+      isCovered(m.id, coveredBases) ||
+      isCoveredBySeq(m.ledgerSeq, seqIntervals)
+    ) {
+      hiddenIndices.add(i);
+    }
+  }
+  const sigExemptIndices = computeGoogleSignatureWithdrawals(
+    messages,
+    hiddenIndices,
+    isCompressTool,
+  );
+
   return stripOrphanedReasoning(
     stripOrphanedToolResults(
       stripOrphanedToolCalls(
@@ -234,11 +268,13 @@ export function prune(
           messages,
           coveredBases,
           // #4316 layer 3: positional claims, built once per prune pass.
-          coveredSeqIntervals(state),
+          seqIntervals,
           firstUserIndex,
+          firstUserPinEnd,
           anchors,
           knownSummaryIds,
           options.headSummaryAnchors === true,
+          sigExemptIndices,
         ),
         isCompressTool,
       ),
@@ -458,32 +494,12 @@ function rebuildMessages(
   // coverage, immune to id churn), threaded from prune().
   seqIntervals: Array<{ start: number; end: number }>,
   firstUserIndex: number,
+  firstUserPinEnd: number,
   anchors: SummaryAnchor[],
   knownSummaryIds: Set<string>,
   headAnchors: boolean,
+  sigExemptIndices: ReadonlySet<number>,
 ): CoreMessage[] {
-  // #3642: canonical granularity splits one wire message into one core per
-  // content part, so the opening user message can be a RUN of user cores
-  // (text + image + …) sharing one wireIndex. The first-user pin protects
-  // the OPENING WIRE MESSAGE, not merely its first core: a multimodal
-  // opening keeps its image bytes through folds (pre-split the merged core
-  // carried them in its sidecar and the single-core pin preserved both).
-  // Kernel-rendered cores (no wireIndex) never extend the run, and neither
-  // does an adjacent but different wire message. Run length 1 keeps the
-  // legacy shape byte-for-byte.
-  let firstUserPinEnd = firstUserIndex + 1;
-  if (firstUserIndex >= 0) {
-    const firstWire = wireIndexOf(messages[firstUserIndex]!);
-    if (firstWire !== undefined) {
-      while (
-        firstUserPinEnd < messages.length &&
-        messages[firstUserPinEnd]!.role === "user" &&
-        wireIndexOf(messages[firstUserPinEnd]!) === firstWire
-      ) {
-        firstUserPinEnd++;
-      }
-    }
-  }
   const ix = anchors.length > 0 ? buildAnchorPairingIndex(messages) : null;
   const safeAnchors = anchors
     .map((anchor) => ({
@@ -535,12 +551,14 @@ function rebuildMessages(
       index = firstUserPinEnd - 1;
       continue;
     }
-    if (isCovered(messages[index]!.id, coveredBases)) continue;
-    // #4316 layer 3: positional coverage — a stamped message inside any
-    // active block's exact ledger interval is covered even when its id was
-    // re-minted (the id check above just missed it by construction). Runs
-    // after the pin and the id path so unstamped behavior is untouched.
-    if (isCoveredBySeq(messages[index]!.ledgerSeq, seqIntervals)) continue;
+    if (!sigExemptIndices.has(index)) {
+      if (isCovered(messages[index]!.id, coveredBases)) continue;
+      // #4316 layer 3: positional coverage — a stamped message inside any
+      // active block's exact ledger interval is covered even when its id was
+      // re-minted (the id check above just missed it by construction). Runs
+      // after the pin and the id path so unstamped behavior is untouched.
+      if (isCoveredBySeq(messages[index]!.ledgerSeq, seqIntervals)) continue;
+    }
     // A stale copy of a block's summary from a previously-pruned view:
     // the freshly rendered one above replaces it. Active blocks re-render
     // at their anchor; consumed blocks (chain re-fold) are covered by their

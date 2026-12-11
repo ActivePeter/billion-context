@@ -1,6 +1,7 @@
 import { rawForRef, refForRaw, BLOCKED_REF } from "./refs.js";
 import { ACP_TOOL_NAMES, ABSORB_TOOL_NAME, BLOCK_OP_TOOL_NAMES } from "./compress-tools.js";
 import { isStoredPlaceholderText } from "./ccr.js";
+import { computeGoogleSignatureWithdrawals } from "./turn-integrity.js";
 import {
   collectFailedCompressCallIds,
   collectLatestProtected,
@@ -132,7 +133,15 @@ export function hideAbsorbedMessages(
     if (record.callMessageId) hidden.add(record.callMessageId);
     if (record.resultMessageId) hidden.add(record.resultMessageId);
   }
-  return messages.filter((msg) => !hidden.has(msg.id));
+  const hiddenIndices = new Set<number>();
+  for (let i = 0; i < messages.length; i++) {
+    if (hidden.has(messages[i]!.id)) hiddenIndices.add(i);
+  }
+  // #7913 parity: never drop a Gemini thought-signature anchor call (or its
+  // paired result) while an unsigned sibling tool-call of the same turn stays
+  // visible — Gemini rejects the surviving unsigned functionCall with HTTP 400.
+  const sigExempt = computeGoogleSignatureWithdrawals(messages, hiddenIndices);
+  return messages.filter((_, i) => !hiddenIndices.has(i) || sigExempt.has(i));
 }
 
 export interface AppendAbsorbPromptsResult {
