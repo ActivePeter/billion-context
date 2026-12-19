@@ -51,12 +51,13 @@
 // input; the runtime wrapper records events only and never blocks traffic.
 
 import { parseStoredPlaceholder, type CompressionState, type CoreMessage } from "acp-kernel";
-import { openaiToCore, anthropicToCore, responsesToCore, googleToCore } from "acp-kernel/wire";
+import { openaiToCore, anthropicToCore, responsesToCore, googleToCore, type BiliMessage } from "acp-kernel/wire";
 import { log as loggerLog } from "./logger.js";
 import { invariantJudgeEnabled } from "./knobs.js";
 import { normalizeEchoArtifacts } from "./loop/tag-echo-filter.js";
 import { collectSeparatorManifest, SeparatorManifest, separatorProvenanceSet, type SeparatorSlot } from "./server/responses-ordering.js";
 import { isSeparatorCoreShaped, separatorCoreProvenance } from "./server/responses-separator.js";
+import type { GoogleReplayedInjectionProvenance } from "./server/google-wire-injections.js";
 
 // `<acp tokens="N" type="T">ref</acp>`; angle brackets hex-escaped per KDD#2.
 // An optional leading newline is consumed too — the renderer injects the tag on
@@ -163,6 +164,45 @@ interface JudgeOptions {
   // when the exit actually carries fold evidence (anchor or success receipt);
   // zero carriers + missing covered cells is the anomaly that must stay red.
   coveredIds?: ReadonlySet<string>;
+  /** Anchored Google wire injections replayed onto this outbound body (producer provenance). */
+  replayedGoogleInjections?: readonly GoogleReplayedInjectionProvenance[];
+}
+
+function resolveReplayedGoogleCores(
+  exit: readonly CoreMessage[],
+  provenance?: readonly GoogleReplayedInjectionProvenance[],
+): Set<number> {
+  const out = new Set<number>();
+  if (!provenance || provenance.length === 0) return out;
+  const byWireIndex = new Map<number, number[]>();
+  for (let idx = 0; idx < exit.length; idx++) {
+    const m = exit[idx]!;
+    if (m.role !== "user" || m.contentType !== "text") continue;
+    const wi = (m as BiliMessage).wireIndex;
+    if (typeof wi !== "number") continue;
+    let list = byWireIndex.get(wi);
+    if (!list) {
+      list = [];
+      byWireIndex.set(wi, list);
+    }
+    list.push(idx);
+  }
+  const claimed = new Set<number>();
+  for (const item of provenance) {
+    const candidates = byWireIndex.get(item.wireIndex);
+    if (!candidates) continue;
+    const expected = normalizeEchoArtifacts(item.text.replace(RENDER_TAG_RE, "")).trim();
+    for (let c = candidates.length - 1; c >= 0; c--) {
+      const idx = candidates[c]!;
+      if (claimed.has(idx)) continue;
+      if (normText(exit[idx]!) === expected) {
+        claimed.add(idx);
+        out.add(idx);
+        break;
+      }
+    }
+  }
+  return out;
 }
 
 function normText(m: CoreMessage): string {
@@ -567,6 +607,7 @@ export function judgeInboundOutbound(
     return -1;
   };
   const coveredIds = opts.coveredIds;
+  const replayedExitCores = resolveReplayedGoogleCores(exit, opts.replayedGoogleInjections);
   const violations: Violation[] = [];
   let matched = 0;
   let total = 0;
@@ -623,6 +664,7 @@ export function judgeInboundOutbound(
         // client lookalike and report it as dropped/rewritten. Only an element
         // that fails equality may be treated as unattributable.
         if (stableEqual(e, x)) { found = k; break; }
+        if (replayedExitCores.has(k)) continue;
         if (isUnattributableSeparator(k)) continue;
         scanned++;
         if (scanned > cap) break;
@@ -638,7 +680,7 @@ export function judgeInboundOutbound(
       if (located) {
         for (let k = j; k < found; k++) {
           const x = exit[k];
-          if (isCarrier(x) || isReasoning(x) || isProvenOrUnattributableSeparator(k)) continue;
+          if (isCarrier(x) || isReasoning(x) || isProvenOrUnattributableSeparator(k) || replayedExitCores.has(k)) continue;
           violations.push({ kind: "mid-insertion", index: i, detail: `unexplained outbound element before tail inbound[${i}]: ${fp(x)}` });
         }
       }
@@ -678,6 +720,7 @@ export function judgeInboundOutbound(
         // ownership of this send is unknown, so it may never be skipped into a
         // false drop/rewrite finding. Ownership is never inferred from text.
         if (stableEqual(e, x)) { found = k; break; }
+        if (replayedExitCores.has(k)) continue;
         if (isUnattributableSeparator(k)) continue;
         scanned++;
         if (scanned > maxGap) break;
@@ -693,6 +736,20 @@ export function judgeInboundOutbound(
           covered++;
           continue;
         }
+        if (folded) {
+          let onlyExemptLeft = true;
+          for (let k = j; k < freezeEnd; k++) {
+            if (!replayedExitCores.has(k) && !isReasoning(exit[k]!)) {
+              onlyExemptLeft = false;
+              break;
+            }
+          }
+          if (onlyExemptLeft) {
+            foldStart = i;
+            j = freezeEnd;
+            break;
+          }
+        }
         violations.push({
           kind: nearTwin ? "mid-history-rewrite" : "mid-history-drop",
           index: i,
@@ -704,7 +761,7 @@ export function judgeInboundOutbound(
 
       for (let k = j; k < found; k++) {
         const x = exit[k];
-        if (isCarrier(x) || isReasoning(x) || isProvenOrUnattributableSeparator(k)) continue;
+        if (isCarrier(x) || isReasoning(x) || isProvenOrUnattributableSeparator(k) || replayedExitCores.has(k)) continue;
         violations.push({ kind: "mid-insertion", index: i, detail: `unexplained outbound element before inbound[${i}]: ${fp(x)}` });
       }
       matched++;
@@ -712,11 +769,11 @@ export function judgeInboundOutbound(
     }
 
     // Carrier pinning (I2): a non-carrier element sitting before the fold carrier
-    // that exceeds the matched frozen prefix means the anchor drifted.
-    if (folded && sumIdx > matched) {
-      for (let k = matched; k < sumIdx; k++) {
+    // that exceeds the matched frozen prefix cursor means the anchor drifted.
+    if (folded && sumIdx > j) {
+      for (let k = j; k < sumIdx; k++) {
         const x = exit[k];
-        if (isCarrier(x) || isReasoning(x) || isProvenOrUnattributableSeparator(k)) continue;
+        if (isCarrier(x) || isReasoning(x) || isProvenOrUnattributableSeparator(k) || replayedExitCores.has(k)) continue;
         violations.push({ kind: "carrier-drift", index: -1, detail: `element before fold carrier at outbound[${k}]: ${fp(x)}` });
         break;
       }
@@ -801,6 +858,8 @@ interface InvariantJudgeInput {
   separatorOwnershipUnknown?: boolean;
   /** #4401: active-block coverage from host state (see JudgeOptions.coveredIds). */
   coveredIds?: ReadonlySet<string>;
+  /** Producer-owned provenance for replayed anchored Google wire injections. */
+  replayedGoogleInjections?: readonly GoogleReplayedInjectionProvenance[];
 }
 
 // Host-state side of #4401: the ids an ACTIVE fold block covers. These are the
@@ -904,6 +963,9 @@ export function maybeRunInvariantJudge(input: InvariantJudgeInput): ReadonlySet<
       ...(separatorProvenance !== undefined ? { separatorProvenance } : {}),
       ...(input.separatorOwnershipUnknown === true ? { separatorOwnershipUnknown: true } : {}),
       ...(input.coveredIds !== undefined ? { coveredIds: input.coveredIds } : {}),
+      ...(input.replayedGoogleInjections !== undefined && input.replayedGoogleInjections.length > 0
+        ? { replayedGoogleInjections: input.replayedGoogleInjections }
+        : {}),
     });
     // Every judged request reports its verdict (ok or not): consumers must be
     // able to see folded-but-clean traffic too, not just violations — that is
@@ -941,6 +1003,7 @@ export function maybeJudgeContinuity(
   /** #564/#2627: what this function (or the main-lane judge) returned for
    *  `prev` — the entry markers bili proved it owned when it sent them. */
   prevSeparatorProvenance?: ReadonlySet<number>,
+  replayedGoogleInjections?: readonly GoogleReplayedInjectionProvenance[],
 ): ReadonlySet<number> | undefined {
   const hasSlots = Array.isArray(slots) && slots.length > 0 && Array.isArray(bodyArr);
   if (!armed() || (!prev && !hasSlots)) return undefined;
@@ -966,6 +1029,7 @@ export function maybeJudgeContinuity(
     const v = judgeInboundOutbound(entry, exitCores, {
       ...(provenance !== undefined ? { separatorProvenance: provenance } : {}),
       ...(prevSeparatorProvenance !== undefined && prevSeparatorProvenance.size > 0 ? { entrySeparatorProvenance: prevSeparatorProvenance } : {}),
+      ...(replayedGoogleInjections !== undefined && replayedGoogleInjections.length > 0 ? { replayedGoogleInjections } : {}),
     });
     (sink ?? defaultSink(sessionId, "loop"))({ ...v, lane: "loop" });
     return provenance;

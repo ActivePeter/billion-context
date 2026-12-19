@@ -2,7 +2,17 @@ import http from "node:http";
 import type { CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
 import { renderNudgeText, viableRanges } from "acp-kernel";
 import { recordNudgeInject } from "../cache-ledger.js";
-import { coreToGoogle, googleToCore, normalizeGoogleUserPartOrder, type BiliMessage, type GoogleContent, type GooglePart, type GoogleRequestBody, type GoogleSystemInstruction, type GoogleTool } from "acp-kernel/wire";
+import { coreToGoogle, googleToCore, type BiliMessage, type GoogleContent, type GooglePart, type GoogleRequestBody, type GoogleSystemInstruction, type GoogleTool } from "acp-kernel/wire";
+import {
+    appendGoogleTextToContents,
+    buildGoogleContentsWithAnchors,
+    readGoogleWireInjections,
+    replayGoogleWireInjections,
+    type GoogleReplayedInjectionProvenance,
+    type GoogleWireCommitPlan,
+    type GoogleWireEphemeralTailItem,
+    type GoogleWirePendingInjection,
+} from "./google-wire-injections.js";
 import type { ProxyOptions } from "../config.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, applyMsgIdPin, applyWireMsgIdPin, validateMsgIds, validateWireMsgIds, wirePinGroups } from "../msgid-pin.js";
 import { featureEnabled } from "../rollout.js";
@@ -48,21 +58,6 @@ import { injectGoogleTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
-
-function appendGoogleNudge(contents: GoogleContent[], text: string, model?: string): GoogleContent[] {
-    const last = contents[contents.length - 1];
-    if (last && (last.role ?? "user") !== "model") {
-        const parts = Array.isArray(last.parts) ? last.parts : [];
-        // #3159: a plain-text tail after a functionResponse part 400s on
-        // Vertex — normalize so the new text leads (#5390: skipped for Claude
-        // targets, whose Anthropic-behind-Google backend wants tool_result first).
-        return [
-            ...contents.slice(0, -1),
-            { ...last, parts: normalizeGoogleUserPartOrder([...parts, { text }], { model }) },
-        ];
-    }
-    return [...contents, { role: "user", parts: [{ text }] }];
-}
 
 /** Gemini native wire (`POST /v1beta/models/<model>:generateContent|
  *  :streamGenerateContent`): the OpenAI branch's twin — hoist the system
@@ -122,6 +117,10 @@ export async function prepareGoogle(
     let processedMessages: CoreMessage[] = [];
     let originalMessages: CoreMessage[] = [];
     let judgeBaseline: readonly CoreMessage[] | undefined;
+    let googleWireCommit: GoogleWireCommitPlan | undefined;
+    let googleReplayedInjections: GoogleReplayedInjectionProvenance[] | undefined;
+    let googleRoutineT1DedupSuppressed = false;
+    let googleEphemeralTail: GoogleWireEphemeralTailItem[] | undefined;
     let nudge: NudgeDecision | undefined;
     let nudgeOutcome: Prepared["nudgeOutcome"];
     let nudgeStampsBefore: Prepared["nudgeStampsBefore"];
@@ -427,7 +426,7 @@ export async function prepareGoogle(
         // (shouldInject), not only the host emergency arm (see
         // breakerRescueGrant).
         const modelWantsIt = turn.nudge !== undefined && (turn.nudge.shouldInject || nudgeEmergency);
-        const willInjectNudge = !nudgeHeldAfterReject && nudgeOn({
+        let willInjectNudge = !nudgeHeldAfterReject && nudgeOn({
             injectNudge: opts.compress.injectNudge,
             hasNudgePlan: !!turn.nudge,
             compressSurfaceOn: laneDecisions.compressSurfaceOn,
@@ -439,9 +438,32 @@ export async function prepareGoogle(
             growthFoldingArmed: growthFoldingArmed(loopConfig, undefined, autoFoldFloor(session)),
             modelWantsIt,
         });
-        const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
-        if (caLine) log("info", caLine);
-        log("info", diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, model, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool)));
+        if (!isTitleGen && willInjectNudge && turn.nudge) {
+            const isRoutineLowWaterT1 =
+                turn.nudge.tier === 1 &&
+                turn.nudge.breakdown.emergencyOverride !== 1 &&
+                turn.nudge.breakdown.overLimit !== 1 &&
+                turn.nudge.breakdown.escalationBand !== 1 &&
+                !nudgeEmergency;
+            if (isRoutineLowWaterT1) {
+                const preWireState = readGoogleWireInjections(session);
+                if (preWireState.entries.length > 0) {
+                    const currentFoldEpoch = typeof session.state.nextRunId === "number" ? session.state.nextRunId : 1;
+                    const turnCoreIds = new Set(turn.messages.map((m) => m.id));
+                    const hasLiveUnansweredNudge = preWireState.entries.some(
+                        (e) =>
+                            e.kind === "nudge" &&
+                            turnCoreIds.has(e.anchorId) &&
+                            e.foldEpoch === currentFoldEpoch,
+                    );
+                    if (hasLiveUnansweredNudge) {
+                        willInjectNudge = false;
+                        nudgeOutcome = "skipped";
+                        googleRoutineT1DedupSuppressed = true;
+                    }
+                }
+            }
+        }
         processedMessages = stripKernelSummaries(turn.messages, turn.state);
         // #1001: a silent client history rewrite takes the same archive+prune path
         // as an announced /compact boundary — syncBlocks above has already
@@ -469,7 +491,7 @@ export async function prepareGoogle(
         // system is assembled below, so the recorded system row is the
         // lane's OUTBOUND system.
         const laneCoreForRecord = egressMessages;
-        rebuiltContents = coreToGoogle(egressMessages, { model });
+        let finalCores: CoreMessage[] = egressMessages;
 
         // ONLY the static compress prompt joins the client's system text — the
         // system instruction is the prefix-cache anchor and must stay
@@ -523,15 +545,85 @@ export async function prepareGoogle(
                 const auth = resolveEgressAuthority({ session, st, sessionId, core: laneCoreForRecord, log, armed });
                 const served = recordAuthorityTurn(st, sessionId, auth, googleOutboundSystem ?? googleClientSystem, log, egressBlockLedgerFor(session), armed, envDebug?.cmd === "create");
                 if (served !== null) {
-                    rebuiltContents = coreToGoogle(served, { model });
+                    finalCores = served;
                 }
             }
         }
         if (injectTools) {
             toolsOut = injectGoogleTool(parsed.tools, [...(absorbActive ? [absorbTools.google] : []), ...(rulesActive ? [RULE_TOOL_GOOGLE] : []), ...(ccrEnabled(session) ? [retrieveToolsFor(retrieveToolName(session)).google] : []), ...(imageRescaleToolArmed(session) ? [READ_ORIGINAL_IMAGE_TOOL_GOOGLE] : []), ...(blockOpsActive ? blockOps.google : [])], surface?.toolPrompts, ccrEnabled(session), externalSummaryEnabled(config));
         }
-        if (sysNotes.length > 0) {
-            rebuiltContents = appendGoogleNudge(rebuiltContents, sysNotes.join("\n\n---\n\n"), model);
+
+        const pendingWireInjections: GoogleWirePendingInjection[] = [];
+        const ephemeralTail: GoogleWireEphemeralTailItem[] = [];
+        let tailAnchorId: string | null = null;
+        let wireStateSnapshot: ReturnType<typeof readGoogleWireInjections> | undefined;
+        let liveUserCoreIds: Set<string> | undefined;
+        let liveUserCoreWireIndex: Map<string, number> | undefined;
+        let replayedSysNoteCount = 0;
+        const activeSysNotes = sysNotes.filter((t) => Boolean(t));
+
+        if (isTitleGen) {
+            rebuiltContents = coreToGoogle(finalCores as BiliMessage[], { model });
+        } else {
+            wireStateSnapshot = readGoogleWireInjections(session);
+            const built = buildGoogleContentsWithAnchors(finalCores, model);
+            liveUserCoreIds = new Set<string>();
+            liveUserCoreWireIndex = new Map<string, number>();
+            for (const anchor of built.anchors) {
+                if (anchor.role !== "user") continue;
+                for (const id of anchor.coreIds) {
+                    liveUserCoreIds.add(id);
+                    liveUserCoreWireIndex.set(id, anchor.wireIndex);
+                }
+            }
+            const replayRes = replayGoogleWireInjections(built.contents, built.anchors, wireStateSnapshot.entries, {
+                model,
+                activeSysNotes,
+            });
+            rebuiltContents = replayRes.contents;
+            googleReplayedInjections = replayRes.replayed.length > 0 ? replayRes.replayed : undefined;
+            replayedSysNoteCount = replayRes.replayedSysNoteCount;
+            const currentFoldEpoch = typeof session.state.nextRunId === "number" ? session.state.nextRunId : 1;
+            if (
+                googleRoutineT1DedupSuppressed &&
+                !replayRes.replayed.some((p) => p.kind === "nudge" && p.foldEpoch === currentFoldEpoch)
+            ) {
+                willInjectNudge = true;
+                nudgeOutcome = undefined;
+                googleRoutineT1DedupSuppressed = false;
+                log("info", `[${sessionId}] [google-wire-injections] R3-M2 unsuppressed routine T1 nudge (foldEpoch=${currentFoldEpoch} had no replayed nudge)`);
+            }
+            const lastAnchor = built.anchors.length > 0 ? built.anchors[built.anchors.length - 1]! : null;
+            tailAnchorId = lastAnchor && lastAnchor.role === "user" ? lastAnchor.tailCoreId : null;
+        }
+        // Record nudge observation & diagnostics after R3-M2 reconciliation so
+        // logs reflect the final true willInjectNudge decision.
+        const caLine = recordNudgeObservation(sessionId, turn, tokenCount, config.modelContextLimit, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool));
+        if (caLine) log("info", caLine);
+        log("info", diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, model, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool)));
+
+        const recordNewInjection = (kind: "nudge" | "sysNotes", text: string): void => {
+            if (isTitleGen || !text) return;
+            if (tailAnchorId) {
+                pendingWireInjections.push(
+                    kind === "nudge"
+                        ? {
+                            anchorId: tailAnchorId,
+                            kind,
+                            text,
+                            foldEpoch: typeof session.state.nextRunId === "number" ? session.state.nextRunId : 1,
+                        }
+                        : { anchorId: tailAnchorId, kind, text },
+                );
+            } else {
+                ephemeralTail.push({ kind, text });
+            }
+        };
+
+        for (let i = replayedSysNoteCount; i < activeSysNotes.length; i++) {
+            const noteText = activeSysNotes[i]!;
+            rebuiltContents = appendGoogleTextToContents(rebuiltContents, noteText, model);
+            recordNewInjection("sysNotes", noteText);
         }
         if (willInjectNudge && turn.nudge) {
             // #2228: model-decided timing (see prepareAnthropic for the policy):
@@ -544,7 +636,9 @@ export async function prepareGoogle(
                     const rendered = renderNudgeText(turn.nudge, prompts, surface?.nudgeSections, "google");
                     const renderedWithPayload = rendered.text;
                     if (rendered.text) {
-                        rebuiltContents = appendGoogleNudge(rebuiltContents, withBreakerRescueSuffix(session, withMarkerIntegrityNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), visibilityMarkers)), model);
+                        const nudgeText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), visibilityMarkers));
+                        rebuiltContents = appendGoogleTextToContents(rebuiltContents, nudgeText, model);
+                        recordNewInjection("nudge", nudgeText);
                         nudgeOutcome = "injected";
                     } else {
                         nudgeOutcome = "skipped";
@@ -560,7 +654,9 @@ export async function prepareGoogle(
                 if (outcome.kind === "yes") {
                     const span = resolveDecisionRange(outcome, ranges);
                     if (span) {
-                        rebuiltContents = appendGoogleNudge(rebuiltContents, withBreakerRescueSuffix(session, withMarkerIntegrityNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config)), visibilityMarkers)), model);
+                        const nudgeText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config)), visibilityMarkers));
+                        rebuiltContents = appendGoogleTextToContents(rebuiltContents, nudgeText, model);
+                        recordNewInjection("nudge", nudgeText);
                         nudgeOutcome = "injected";
                     } else {
                         nudgeOutcome = "skipped";
@@ -576,7 +672,9 @@ export async function prepareGoogle(
                     const rendered = renderNudgeText(turn.nudge, prompts, surface?.nudgeSections, "google");
                     const renderedWithPayload = rendered.text;
                     if (rendered.text) {
-                        rebuiltContents = appendGoogleNudge(rebuiltContents, withBreakerRescueSuffix(session, withMarkerIntegrityNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), visibilityMarkers)), model);
+                        const nudgeText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(withFirstSightDrain(renderedWithPayload, turn.nudge.reason, externalSummaryEnabled(config)), visibilityMarkers));
+                        rebuiltContents = appendGoogleTextToContents(rebuiltContents, nudgeText, model);
+                        recordNewInjection("nudge", nudgeText);
                         nudgeOutcome = "injected";
                     } else {
                         nudgeOutcome = "skipped";
@@ -587,6 +685,17 @@ export async function prepareGoogle(
             }
         } else if (emergencyPressureHeld) {
             nudgeOutcome = "gated";
+        }
+        if (!isTitleGen && wireStateSnapshot) {
+            googleWireCommit = {
+                baseEpoch: wireStateSnapshot.epoch,
+                baseSeq: wireStateSnapshot.nextSeq,
+                liveCoreIds: liveUserCoreIds ?? new Set(finalCores.map((m) => m.id)),
+                liveCoreWireIndex: liveUserCoreWireIndex,
+                activeSysNotes: activeSysNotes.slice(),
+                pending: pendingWireInjections,
+            };
+            googleEphemeralTail = ephemeralTail.length > 0 ? ephemeralTail : undefined;
         }
     } catch (err) {
         // Envelope fault (malformed / re-anchor): hard 400 with the
@@ -600,7 +709,13 @@ export async function prepareGoogle(
         // forbids (the openai lane already rethrows this exact error).
         if (err instanceof EgressAuthorityRejectError) throw err;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
+        rebuiltContents = Array.isArray(parsed.contents) ? parsed.contents : [];
         processedMessages = [];
+        nudgeOutcome = undefined;
+        googleWireCommit = undefined;
+        googleReplayedInjections = undefined;
+        googleRoutineT1DedupSuppressed = false;
+        googleEphemeralTail = undefined;
     }
 
     const rebuilt: GoogleRequestBody = { ...parsed, contents: rebuiltContents, tools: toolsOut, systemInstruction };
@@ -635,7 +750,7 @@ export async function prepareGoogle(
         const ack = buildAck(sessionId);
         if (ack !== undefined) googleResponseHeaders = { [ENV_ACK_HEADER]: ack };
     }
-    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, processedMessages, originalMessages, judgeBaseline, protocol: "google", responseExtraHeaders: googleResponseHeaders, envDebug, stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, google: { system: googleClientSystem, model }, systemNotes: sysNotes, renderTags: renderStrategy } as Prepared;
+    return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, processedMessages, originalMessages, judgeBaseline, protocol: "google", responseExtraHeaders: googleResponseHeaders, envDebug, stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, google: { system: googleClientSystem, model }, googleWireCommit, googleReplayedInjections, googleRoutineT1DedupSuppressed: googleRoutineT1DedupSuppressed || undefined, googleEphemeralTail, systemNotes: sysNotes, renderTags: renderStrategy } as Prepared;
 }
 
 /** `POST /v1beta/models/<model>:countTokens` — the fold-prune twin of
@@ -657,7 +772,17 @@ export function prepareGoogleCountTokens(
         // counted, but nothing is adopted (state is discarded here too).
         const turn = core.processTurn({ messages: msgs, state: session.state, config: ccrLoopConfig(session, config), tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only", contentStore: contentStoreOf(session) });
         const stripped = stripKernelSummaries(turn.messages, turn.state);
-        const rebuilt: GoogleRequestBody = { ...parsed, contents: coreToGoogle(stripped as BiliMessage[], { model }) };
+        const wireState = readGoogleWireInjections(session);
+        const built = buildGoogleContentsWithAnchors(stripped, model);
+        const rawStableNotes = (session.metadata?.["stableSystem.google"] as { notes?: unknown } | undefined)?.notes;
+        const activeSysNotes = Array.isArray(rawStableNotes)
+            ? rawStableNotes.filter((n): n is string => typeof n === "string" && n.length > 0)
+            : [];
+        const replayed = replayGoogleWireInjections(built.contents, built.anchors, wireState.entries, {
+            model,
+            activeSysNotes,
+        });
+        const rebuilt: GoogleRequestBody = { ...parsed, contents: replayed.contents };
         log("info", `[${sessionId}] countTokens pruned: ${msgs.length} → ${stripped.length} msgs`);
         return {
             body: JSON.stringify(rebuilt),
@@ -667,6 +792,7 @@ export function prepareGoogleCountTokens(
             protocol: "google",
             stream: false,
             compressInjected: false,
+            googleReplayedInjections: replayed.replayed.length > 0 ? replayed.replayed : undefined,
         };
     } catch (err) {
         log("warn", `[${sessionId}] countTokens prune failed, forwarding unchanged: ${String(err)}`);

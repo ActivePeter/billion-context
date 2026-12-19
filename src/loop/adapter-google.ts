@@ -1,6 +1,15 @@
 import type { CoreMessage } from "acp-kernel";
 import { coreToGoogle } from "acp-kernel/wire";
 import type { GooglePart } from "acp-kernel/wire";
+import {
+    appendGoogleTextToContents,
+    buildGoogleContentsWithAnchors,
+    concatGoogleContentsSafely,
+    replayGoogleWireInjections,
+    type GoogleReplayedInjectionProvenance,
+    type GoogleWireEphemeralTailItem,
+    type GoogleWireInjectionEntry,
+} from "../server/google-wire-injections.js";
 import { buildVisibilityMarker } from "./core.js";
 import { ACP_NAME_ALT, composeStreamFilters, createBiliArtifactFilter, createMarkerLineFilter, createTagEchoFilter } from "./tag-echo-filter.js";
 import { degenerateTurnWarning } from "../degenerate-turn.js";
@@ -462,12 +471,30 @@ function createTurnBleedBreaker(): {
     };
 }
 
+export interface GoogleAdapterReplayOptions {
+    replayEntries?: readonly GoogleWireInjectionEntry[];
+    ephemeralTail?: readonly GoogleWireEphemeralTailItem[];
+    onReplayProvenance?: (replayed: GoogleReplayedInjectionProvenance[]) => void;
+}
+
+function isGoogleLoopSyntheticId(id: string | undefined): boolean {
+    if (typeof id !== "string") return false;
+    return (
+        id.startsWith("acp_loop_") ||
+        id.startsWith("acp_degenerate_retry_") ||
+        id.startsWith("acp_retrieved_") ||
+        id.startsWith("acp_truncation_retry_") ||
+        id.startsWith("acp_draft_tail_retry_")
+    );
+}
+
 export function createGoogleAdapter(
     requestBody: Record<string, unknown>,
     clientSystem?: string,
     absorbName?: string,
     model?: string,
     notes?: string[],
+    replayOpts?: GoogleAdapterReplayOptions,
 ): CompressLoopAdapter {
     // Gemini carries the model in the URL path, not the body, so the server
     // hands it in; the body lookup only covers hand-built requests.
@@ -496,10 +523,48 @@ export function createGoogleAdapter(
 
     return {
         buildRequest(coreMessages, systemPrompt, body) {
-            const contents = coreToGoogle(coreMessages, { model: modelVersion });
-            if (notes && notes.length > 0) {
-                for (const text of notes) contents.push({ role: "user", parts: [{ text }] });
+            const splitIdx = coreMessages.findIndex((m) => isGoogleLoopSyntheticId(m.id));
+            const baseCores = splitIdx >= 0 ? coreMessages.slice(0, splitIdx) : coreMessages;
+            const loopCores = splitIdx >= 0 ? coreMessages.slice(splitIdx) : [];
+
+            const activeNotes = (notes ?? []).filter((t) => Boolean(t));
+            const built = buildGoogleContentsWithAnchors(baseCores, modelVersion);
+            const entries = replayOpts?.replayEntries ?? [];
+            const replayedResult = replayGoogleWireInjections(built.contents, built.anchors, entries, {
+                model: modelVersion,
+                activeSysNotes: activeNotes,
+            });
+            let baseContents = replayedResult.contents;
+            let sysCursor = replayedResult.replayedSysNoteCount;
+            const ephemeralTail = replayOpts?.ephemeralTail;
+            if (ephemeralTail && ephemeralTail.length > 0) {
+                let ephemeralSysHalted = false;
+                for (const item of ephemeralTail) {
+                    if (!item.text) continue;
+                    if (item.kind === "sysNotes") {
+                        if (ephemeralSysHalted || sysCursor >= activeNotes.length || item.text !== activeNotes[sysCursor]) {
+                            // Earlier sysNote anchor was folded in this loop round;
+                            // skip out-of-order ephemeral sysNotes and let the canonical
+                            // suffix loop below re-append activeNotes[sysCursor..] cleanly.
+                            ephemeralSysHalted = true;
+                            continue;
+                        }
+                        baseContents = appendGoogleTextToContents(baseContents, item.text, modelVersion);
+                        sysCursor += 1;
+                        continue;
+                    }
+                    baseContents = appendGoogleTextToContents(baseContents, item.text, modelVersion);
+                }
             }
+            let contents = loopCores.length > 0
+                ? concatGoogleContentsSafely(baseContents, coreToGoogle(loopCores, { model: modelVersion }), modelVersion)
+                : baseContents;
+
+            for (let i = sysCursor; i < activeNotes.length; i++) {
+                contents = appendGoogleTextToContents(contents, activeNotes[i]!, modelVersion);
+            }
+            replayOpts?.onReplayProvenance?.(replayedResult.replayed);
+
             const rebuilt: Record<string, unknown> = { ...body, contents };
             // The model lives in the URL path, `alt=sse` in the query, and the
             // output cap in generationConfig.maxOutputTokens — a body carrying

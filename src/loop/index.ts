@@ -15,7 +15,7 @@ export { createGoogleAdapter } from "./adapter-google.js";
 import { createResponsesAdapter } from "./adapter-responses.js";
 import { createOpenaiAdapter } from "./adapter-openai.js";
 import { createAnthropicAdapter } from "./adapter-anthropic.js";
-import { createGoogleAdapter } from "./adapter-google.js";
+import { createGoogleAdapter, type GoogleAdapterReplayOptions } from "./adapter-google.js";
 import type { CompressLoopAdapter } from "./core.js";
 import type { ResponsesProjection } from "acp-kernel/wire";
 import type { AnthropicRequestBody } from "acp-kernel/wire";
@@ -28,7 +28,7 @@ export function pickAdapter(
     anthropicSystem?: AnthropicRequestBody["system"],
     openaiSystem?: string,
     absorbName?: string,
-    google?: { system?: string; model?: string },
+    google?: { system?: string; model?: string; replay?: GoogleAdapterReplayOptions },
     systemNotes?: string[],
     streamErrorShape?: "protocol" | "completion",
     anthropicCacheMarks?: Map<string, { type: "ephemeral" }>,
@@ -41,6 +41,6 @@ export function pickAdapter(
     if (protocol === "responses") return createResponsesAdapter(textProtocol, responsesProjection, absorbName, systemNotes);
     if (protocol === "openai") return createOpenaiAdapter(requestBody, openaiSystem, absorbName, systemNotes, shape);
     if (protocol === "anthropic") return createAnthropicAdapter(requestBody, anthropicSystem, systemNotes, shape, anthropicCacheMarks, anthropicClientCacheControls, absorbArmed);
-    if (protocol === "google") return createGoogleAdapter(requestBody, google?.system, absorbName, google?.model, systemNotes);
+    if (protocol === "google") return createGoogleAdapter(requestBody, google?.system, absorbName, google?.model, systemNotes, google?.replay);
     throw new Error(`[acp-loop] unknown protocol: ${protocol}`);
 }

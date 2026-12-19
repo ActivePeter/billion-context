@@ -3,6 +3,7 @@ import { createHandoffReply, captureHandoffJson } from "./handoff-response.js";
 import { checkOutboundBody, OutboundBodyTooLargeError } from "../request-body-budget.js";
 import { activeBlockCoveredIds, maybeRunInvariantJudge } from "../invariant-judge.js";
 import { repairResponsesAssistantOrdering, reanchorSeparatorManifest, separatorManifestAnchored, type SeparatorSlot } from "./responses-ordering.js";
+import { commitGoogleWireInjections, snapshotGoogleWireInjections, type GoogleReplayedInjectionProvenance, type GoogleWireEphemeralTailItem } from "./google-wire-injections.js";
 // #1440 P2 cut 4: upstream relay zone (forward) extracted verbatim from src/server.ts — pure move, zero behavior change.
 
 import http from "node:http";
@@ -541,6 +542,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // skips only its separator-ownership checks (I1/I2 for separators) for this
     // send — it grants no exemption and every other integrity check still runs.
     let separatorOwnershipUnknown = false;
+    let googleReplayProvenanceInvalidated = false;
     // Opaque host rewrite: the producer DID mint claims, their proof is gone, and
     // the bytes still contain separators we can no longer attribute. Dropping the
     // manifest alone would tell the judge "no producer claims exist" and it would
@@ -709,6 +711,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 if (applied.dropped > 0) {
                     wireBody = applied.body;
                     invalidateSeparatorOwnership();
+                    googleReplayProvenanceInvalidated = true;
                     log("info", `[${prepared?.session.id ?? "passthrough"}] [compat] dropped ${applied.dropped} field(s) per compat.dropFields (${compatDropPaths.join(", ")}) (#1757)`);
                 }
             }
@@ -977,7 +980,10 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             const scrubbed = scrubLoneSurrogatesOnWire(wireBody);
             // #564/#2627: the scrub rewrites escape sequences inside string leaves,
             // including separator text — the manifest's byte binding dies with it.
-            if (scrubbed !== wireBody) invalidateSeparatorOwnership();
+            if (scrubbed !== wireBody) {
+                invalidateSeparatorOwnership();
+                googleReplayProvenanceInvalidated = true;
+            }
             wireBody = scrubbed;
         }
         // #6003 phase 2: run the user egress-transform pipeline on the final
@@ -991,6 +997,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             if (wireBody !== beforeEgress) {
                 outboundCopyRewritten = true;
                 invalidateSeparatorOwnership();
+                googleReplayProvenanceInvalidated = true;
             }
         }
         applyResign(headers, wireBody);
@@ -1290,6 +1297,9 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             // #4401: active-block coverage — in the plugin carrier regime the
             // covered cells' absence is the fold itself, not a drop.
             coveredIds: activeBlockCoveredIds(prepared.session.state),
+            ...(!googleReplayProvenanceInvalidated && prepared.googleReplayedInjections && prepared.googleReplayedInjections.length > 0
+                ? { replayedGoogleInjections: prepared.googleReplayedInjections }
+                : {}),
         });
         const sentSlot = lastForwardedBody(prepared.session);
         if (sentSlot !== undefined && ownedSeparatorCores !== undefined) sentSlot.ownedSeparatorCores = ownedSeparatorCores;
@@ -2201,6 +2211,11 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         }
         return;
     }
+    let googleDroppedPending: GoogleWireEphemeralTailItem[] = [];
+    if (prepared?.googleWireCommit && !prepared.sidePassthrough && req.method === "POST") {
+        const commitRes = commitGoogleWireInjections(prepared.session, prepared.googleWireCommit, log);
+        googleDroppedPending = commitRes.droppedPending;
+    }
     // #1647: hold the client across streaming-phase silence — upstream pings
     // swallowed by the rewrite/strip pipes, buffered rounds (see
     // beginStreamKeepalive). SSE only: comment injection is framing-safe only
@@ -2716,11 +2731,28 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             const systemPrompt = prepared.protocol === "responses"
                 ? joinResponsesSystemSections([baseSystemPrompt, genBoundaryNote, absorbSection, blockOpsSection].filter(s => s !== ""))
                 : baseSystemPrompt + (genBoundaryNote ? `\n\n${genBoundaryNote}` : "") + (absorbSection ? `\n\n${absorbSection}` : "") + (blockOpsSection ? `\n\n${blockOpsSection}` : "");
+            let loopGoogleReplayedProvenance: GoogleReplayedInjectionProvenance[] = [];
+            const round2EphemeralTail: GoogleWireEphemeralTailItem[] = [
+                ...(prepared.googleEphemeralTail ?? []),
+                ...googleDroppedPending,
+            ];
+            const googleAdapterOpts = prepared.protocol === "google"
+                ? {
+                    ...prepared.google,
+                    replay: {
+                        replayEntries: snapshotGoogleWireInjections(prepared.session),
+                        ephemeralTail: round2EphemeralTail.length > 0 ? round2EphemeralTail : undefined,
+                        onReplayProvenance: (replayed: GoogleReplayedInjectionProvenance[]) => {
+                            loopGoogleReplayedProvenance = replayed;
+                        },
+                    },
+                }
+                : prepared.google;
             // #1295: commandcode keeps the internal protocol "openai" (request
             // shape is openai-completions) but speaks bare JSONL on the wire.
             const adapter = prepared.commandcode
                 ? createCommandcodeAdapter(parsedReq, prepared.openaiSystemText, absorbActive ? absorbToolName(loopConfig) : undefined, prepared.systemNotes)
-                : pickAdapter(prepared.protocol, parsedReq, textProtocol, prepared.responsesProjection, prepared.anthropicSystem, prepared.openaiSystemText, absorbActive ? absorbToolName(loopConfig) : undefined, prepared.google, prepared.systemNotes, opts.streamErrorShape, prepared.anthropicCacheMarks, prepared.anthropicClientCacheControls, absorbActive);
+                : pickAdapter(prepared.protocol, parsedReq, textProtocol, prepared.responsesProjection, prepared.anthropicSystem, prepared.openaiSystemText, absorbActive ? absorbToolName(loopConfig) : undefined, googleAdapterOpts, prepared.systemNotes, opts.streamErrorShape, prepared.anthropicCacheMarks, prepared.anthropicClientCacheControls, absorbActive);
             // #564/#2627: separator slots for the CURRENT round's body, refreshed
             // by each fold. The loop reads this through `ctx.separatorSlots` so the
             // continuity judge sees the same producer record prepare sees.
@@ -2796,7 +2828,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             const loopBillingUpstream = route?.rewrittenUrl ?? (/^https?:\/\//i.test(req.url ?? "") ? req.url ?? undefined : opts.upstream);
             const loop = runCompressLoop(
                 responseBody,
-                { core, config, messages: prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages, compressMessages: prepared.originalMessages, session: prepared.session, reply, log: ctx.log, proxyUrl, skippedProxy, upstreamOrigin: targetOrigin, protocol: prepared.protocol, textProtocol, debug: opts.debug, refreshFolded, separatorSlots: () => loopSeparatorSlots, visibilityMarkers, dumpSse: loopDumpDir ? (name, stream) => dumpStreamToFile(stream, loopDumpDir, name) : undefined, imageLearn: { host: upstreamHost(loopBillingUpstream), fp: `${imageBillingFor(opts, loopBillingUpstream)}:${imageTokenCapFor(opts, loopBillingUpstream)}` } },
+                { core, config, messages: prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages, compressMessages: prepared.originalMessages, session: prepared.session, reply, log: ctx.log, proxyUrl, skippedProxy, upstreamOrigin: targetOrigin, protocol: prepared.protocol, textProtocol, debug: opts.debug, refreshFolded, separatorSlots: () => loopSeparatorSlots, replayedGoogleInjections: () => (compatDropPaths.length > 0 ? undefined : loopGoogleReplayedProvenance), visibilityMarkers, dumpSse: loopDumpDir ? (name, stream) => dumpStreamToFile(stream, loopDumpDir, name) : undefined, imageLearn: { host: upstreamHost(loopBillingUpstream), fp: `${imageBillingFor(opts, loopBillingUpstream)}:${imageTokenCapFor(opts, loopBillingUpstream)}` } },
                 parsedReq,
                 // #3280: egress goes out enveloped via wireTransform, so every
                 // round-2+ response comes back enveloped too — unwrap at the loop's

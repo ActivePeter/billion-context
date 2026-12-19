@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { createCore, type CompressionCore, type CompressionState, type Config, type CoreMessage, type NudgeDecision, type Prompts, type PackSurface, type RenderStrategy, defaultPrompts, deactivateBlock } from "acp-kernel";
 import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type ResolvedKernelConfig } from "./compress-settings.js";
+import type { GoogleReplayedInjectionProvenance, GoogleWireCommitPlan, GoogleWireEphemeralTailItem } from "./server/google-wire-injections.js";
 import { dropCompressReasoningIds, type CompressReasoningConfig } from "./reasoning-drop.js";
 import type { ProxyOptions, ResignSettings } from "./config.js";
 export type { ProxyOptions } from "./config.js";
@@ -2198,6 +2199,14 @@ export type Prepared = {
      *  rebuild `systemInstruction` and to synthesize chunks on every compress
      *  loop round. */
     google?: { system?: string; model?: string };
+    /** Google wire prefix-cache replay commit plan (committed on upstream 2xx only). */
+    googleWireCommit?: GoogleWireCommitPlan;
+    /** Google wire provenance of replayed historical injections on this outbound body. */
+    googleReplayedInjections?: GoogleReplayedInjectionProvenance[];
+    /** True when a low-water routine T1 nudge was suppressed because a live nudge from the same foldEpoch was replayed. */
+    googleRoutineT1DedupSuppressed?: boolean;
+    /** Google-only: tail injections placed on a synthetic/ephemeral tail (S3 model turn) for Round-2 loop parity. */
+    googleEphemeralTail?: GoogleWireEphemeralTailItem[];
     /** #1085: stable-system-anchor update notes for this turn — re-injected
      *  as trailing user messages so compress-loop rounds see the same
      *  updated-instructions context the main request did. */

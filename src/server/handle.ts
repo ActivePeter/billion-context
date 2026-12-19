@@ -3778,7 +3778,7 @@ async function handleRequest(
                 // window open without refreshing it, mirroring the preflight
                 // exclusion predicate below.
                 storeUnpromptedGate(session, {
-                    nudgeInjected: prepared.nudgeOutcome === "injected",
+                    nudgeInjected: prepared.nudgeOutcome === "injected" || prepared.googleRoutineT1DedupSuppressed === true,
                     requireNudge: preparedCs?.requireNudge === true,
                     requireRecommendation: preparedCs?.requireRecommendation === true,
                     postComPressTail: preparedCs?.postComPressTail === true,

@@ -13,6 +13,7 @@ import { credentialFingerprint, generationParamFp, handleAcpCache, lastForwarded
 import { billOutputUsage } from "../billing.js";
 import { maybeJudgeContinuity } from "../invariant-judge.js";
 import type { SeparatorSlot } from "../server/responses-ordering.js";
+import type { GoogleReplayedInjectionProvenance } from "../server/google-wire-injections.js";
 import { countImagesInParsedBody, countImagesInRawBody } from "../image-tokens.js";
 import { diagnoseSuccessWithoutUsage, lastCompressSuffix, releaseNudgeHold, withSessionLock, type Session } from "../session.js";
 import type { BiliMessage, GooglePart } from "acp-kernel/wire";
@@ -267,6 +268,8 @@ export interface LoopCtx {
      *  minted here rather than by prepare; without this the continuity judge
      *  would read a newly added marker as a mid-insertion. */
     separatorSlots?: () => readonly SeparatorSlot[] | undefined;
+    /** Producer-owned provenance for replayed anchored Google wire injections on the current loop round. */
+    replayedGoogleInjections?: () => readonly GoogleReplayedInjectionProvenance[] | undefined;
     /** #564/#2627: the core list `separatorSlots` indexes into, as rendered into
      *  this round's wire. Read together with the slots so the judge maps producer
      *  identity to a final wire index instead of searching the array. */
@@ -599,8 +602,9 @@ export async function* runCompressLoop(
         // #6003 phase 2: widened to Buffer because a user egress-transform may
         // replace the serialized body with an opaque envelope; every downstream
         // consumer below accepts string|Buffer except noteForwardedBody (coerced).
-        let wireBodyStr: string | Buffer = scrubLoneSurrogateEscapesOnJson(JSON.stringify(wireObj));
-        let wireShedRewrote = false;
+        const rawWireJson = JSON.stringify(wireObj);
+        let wireBodyStr: string | Buffer = scrubLoneSurrogateEscapesOnJson(rawWireJson);
+        let wireShedRewrote = wireBodyStr !== rawWireJson;
         // #6003 phase 2: user egress-transform pipeline on the loop lane's own
         // re-request bodies — before resign, so the
         // signature covers the shipped bytes. A rewrite makes the body opaque to
@@ -635,7 +639,16 @@ export async function* runCompressLoop(
         // skip the separator exemption for that round. The markers proven for the
         // previous body are its entry-side ownership; the ones proven for this
         // body ride its slot to the next round.
-        const ownedSeparatorCores = maybeJudgeContinuity(prevSentFull, wireBodyStr, ctx.protocol, ctx.session.id, ctx.separatorSlots?.(), wireShedRewrote ? undefined : wireArr, prevSent?.ownedSeparatorCores);
+        const ownedSeparatorCores = maybeJudgeContinuity(
+            prevSentFull,
+            wireBodyStr,
+            ctx.protocol,
+            ctx.session.id,
+            ctx.separatorSlots?.(),
+            wireShedRewrote ? undefined : wireArr,
+            prevSent?.ownedSeparatorCores,
+            wireShedRewrote ? undefined : ctx.replayedGoogleInjections?.(),
+        );
         const sentSlot = lastForwardedBody(ctx.session);
         if (sentSlot !== undefined && ownedSeparatorCores !== undefined) sentSlot.ownedSeparatorCores = ownedSeparatorCores;
         // #1843 L1: capture the round's image facts for the learning layer — the

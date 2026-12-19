@@ -14,6 +14,7 @@ import type { InboundSlot, SeamSlot } from "./cache-ledger.js";
 import { isResponsesTurnSeparatorId } from "./turn-separator.js";
 import type { FoldReconcileResult } from "./fold-reconcile.js";
 import type { UnpromptedGateState } from "./unprompted-gate.js";
+import { resetGoogleWireInjections, type GoogleWireInjectionState } from "./server/google-wire-injections.js";
 
 export type BlockView = { text: string; count: number };
 
@@ -366,6 +367,8 @@ export type Session = {
          *  re-stamps, which is safe: no tool call can reach applyRanges before
          *  its own round's prepare. */
         unpromptedGate?: UnpromptedGateState;
+        /** Anchored Google wire injection replay ledger (in-memory cache backed by session_ext). */
+        googleWireInjections?: GoogleWireInjectionState;
         /** #5981: the last model stream on this conversation was CUT before its
          *  terminal event (src/plugin.ts emitUpstreamTruncation sites). A tool
          *  call dispatched out of such a stream can carry EMPTY arguments —
@@ -1912,6 +1915,7 @@ export function resetSessionCompression(session: Session): void {
     session.stats.contextTokens = 0;
     delete session.stats.contextTokensSource;
     session.metadata.nativeCompactionAt = Date.now();
+    resetGoogleWireInjections(session);
     markDirty(session);
 }
 
@@ -1920,6 +1924,7 @@ export function markNativeCompactionBoundary(session: Session): void {
         at: Date.now(),
         pendingRebase: true,
     };
+    resetGoogleWireInjections(session);
     markDirty(session);
 }
 
@@ -1958,6 +1963,7 @@ export function markCompactionBoundary(session: Session): void {
         at: Date.now(),
         pending: true,
     };
+    resetGoogleWireInjections(session);
     markDirty(session);
 }
 
