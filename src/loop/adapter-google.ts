@@ -659,17 +659,17 @@ export function createGoogleAdapter(
             // Held safe unsigned bytes (e.g. a trailing newline run at the end
             // of an unsigned part) must reach the wire IN ORDER before a
             // thought or signed part switches channels — the breaker keeps its
-            // counters/fence state intact across the drain.
-            const drainDegradationHeld = function* (): Generator<ParsedStreamEvent> {
-                if (degradationTripped) return;
+            // counters/fence state intact across the drain. Pure helper: the
+            // caller decides whether the drained bytes attach to an earlier
+            // unsigned part in the same frame (preserving order and call-frame
+            // withholding) or emit directly.
+            const takeDegradationHeldClean = (): string => {
+                if (degradationTripped) return "";
                 const held = degradation.drainSafeHeld();
-                if (held.length === 0) return;
+                if (held.length === 0) return "";
                 const fed = bleed.feed(held);
                 if (fed.bled) turnBled = true;
-                const clean = tagFilter.push(fed.emit);
-                if (clean.length > 0) {
-                    yield { kind: "text", delta: clean, raw: buildChunk([{ text: clean }]) } as ParsedStreamEvent;
-                }
+                return tagFilter.push(fed.emit);
             };
             // Finalize an unterminated trailing thinking line when leaving a
             // thought run (and on flush) so a 3rd standalone closing tag at
@@ -947,6 +947,10 @@ export function createGoogleAdapter(
                 // rebuilt from this), and the filtered part is NOT forwarded
                 // ahead of settle (no double-send, no original-bytes leak).
                 let editedParts: GooglePart[] | null = null;
+                // Index of the most recent non-empty unsigned prose part in
+                // THIS frame; drained held bytes attach there so they keep
+                // their position and stay withheld on call frames.
+                let lastUnsignedIdx = -1;
                 // Drop parts[i..] from the stored/replayed chunk while keeping
                 // earlier edits to preceding parts.
                 const truncatePartsAfter = (i: number): void => {
@@ -991,7 +995,21 @@ export function createGoogleAdapter(
                     if (part.thought === true) {
                         // Cross-channel ordering: release any held safe
                         // unsigned bytes before the thought deltas.
-                        yield* drainDegradationHeld();
+                        const drained = takeDegradationHeldClean();
+                        if (drained.length > 0) {
+                            if (lastUnsignedIdx >= 0) {
+                                editedParts ??= [...parts];
+                                const prev = editedParts[lastUnsignedIdx]!;
+                                editedParts[lastUnsignedIdx] = { ...prev, text: (prev.text ?? "") + drained };
+                                partEvents.push({ kind: "text", delta: drained, rawHandled: true });
+                            } else {
+                                yield { kind: "text", delta: drained, raw: buildChunk([{ text: drained }]) } as ParsedStreamEvent;
+                            }
+                        }
+                        if (turnBled) {
+                            truncatePartsAfter(i);
+                            break;
+                        }
                         inThinkingRun = true;
                         // Read-only observation (KDD #10 / #1960): thought bytes
                         // are never mutated, only inspected for degradation.
@@ -1021,7 +1039,21 @@ export function createGoogleAdapter(
                     if (signed) {
                         // Release held safe unsigned bytes before the signed
                         // part so the client wire stays in order.
-                        yield* drainDegradationHeld();
+                        const drained = takeDegradationHeldClean();
+                        if (drained.length > 0) {
+                            if (lastUnsignedIdx >= 0) {
+                                editedParts ??= [...parts];
+                                const prev = editedParts[lastUnsignedIdx]!;
+                                editedParts[lastUnsignedIdx] = { ...prev, text: (prev.text ?? "") + drained };
+                                partEvents.push({ kind: "text", delta: drained, rawHandled: true });
+                            } else {
+                                yield { kind: "text", delta: drained, raw: buildChunk([{ text: drained }]) } as ParsedStreamEvent;
+                            }
+                        }
+                        if (turnBled) {
+                            truncatePartsAfter(i);
+                            break;
+                        }
                         // Read-only observation: signed bytes stay untouched
                         // (KDD #10 / #1960). On a trip the triggering part and
                         // every later part are excluded from the chunk.
@@ -1061,6 +1093,7 @@ export function createGoogleAdapter(
                         if (fed.bled) turnBled = true;
                         clean = tagFilter.push(fed.emit);
                     }
+                    lastUnsignedIdx = i;
                     if (clean !== part.text) {
                         editedParts ??= [...parts];
                         editedParts[i] = { ...part, text: clean };
@@ -1078,14 +1111,14 @@ export function createGoogleAdapter(
                     rawCallChunks.push({ json: storedParsed === parsed ? json : JSON.stringify(storedParsed), parsed: storedParsed, callIndexes });
                 } else if ((!hasCallPart || degradationTripped) && nonCallPartsOf(storedParsed).length > 0) {
                     if (partEvents.length === 0 && standaloneSigParts(parsed).length > 0) {
-                        if (!degradationTripped) {
+                        if (!degradationTripped && !turnBled) {
                             yield* flushDegradation();
-                            if (!degradationTripped) {
+                            if (!degradationTripped && !turnBled) {
                                 yield* flushBleed();
                                 yield* flushFilter();
                             }
                         }
-                        if (degradationTripped) break;
+                        if (degradationTripped || turnBled) break;
                     }
                     const raw = storedParsed === parsed ? rawBuf : sseFrame(storedParsed);
                     // A frame carrying prose is visible for the loop's retry
@@ -1099,7 +1132,7 @@ export function createGoogleAdapter(
                 // and vanished from the client's stream. The complete frame
                 // above now owns their wire bytes; record the signatures once
                 // for the proxy-tool rebuild as well.
-                if (callIndexes.length === 0 && !degradationTripped) {
+                if (callIndexes.length === 0 && !degradationTripped && !turnBled) {
                     const sigParts = standaloneSigParts(parsed);
                     if (sigParts.length > 0) {
                         for (const sp of sigParts) {
@@ -1111,9 +1144,9 @@ export function createGoogleAdapter(
                     yield { kind: "meta", chunk: rawBuf, firstRoundOnly: true } as ParsedStreamEvent;
                 }
 
-                if (finishReason && !sawDone && !degradationTripped) {
+                if (finishReason && !sawDone && !degradationTripped && !turnBled) {
                     yield* flushDegradation();
-                    if (!degradationTripped) {
+                    if (!degradationTripped && !turnBled) {
                         yield* flushBleed();
                         yield* flushFilter();
                         yield* settleToolCalls();
@@ -1149,6 +1182,13 @@ export function createGoogleAdapter(
                 if (degradationTripped || turnBled) break;
             }
 
+            // Finalize the degradation tail (including an unterminated
+            // trailing thinking line) BEFORE the settlement blocks: a raw-EOF
+            // trip with no finishReason still has to emit diag + STOP +
+            // suppressRetry/degradationAborted so core never blind-retries.
+            if (!sawDone && !degradationTripped && !turnBled) {
+                yield* flushDegradation();
+            }
             // Google SSE semantic degradation: the for-await loop was exited
             // above BEFORE cancelling/aborting the upstream. The degenerate
             // tail never reached the client, and the round ends with a clean
@@ -1193,8 +1233,7 @@ export function createGoogleAdapter(
             }
             // A stream that died mid-flight still has to hand the client the
             // usage it reported, and a held-back filter tail must not be lost.
-            if (!degradationTripped && !turnBled) {
-                yield* flushDegradation();
+            if (!sawDone && !degradationTripped && !turnBled) {
                 yield* flushBleed();
                 yield* flushFilter();
             }

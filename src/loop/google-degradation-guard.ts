@@ -169,6 +169,7 @@ function createVisibleMachine(): {
     let dfaState: AcpOpenState = "idle";
     let dfaNameIdx = 0;
     let dfaAttrLen = 0;
+    let dfaPrevSlash = false;
     let tagBuf = "";
     let tagPending = "";
     let tripped = false;
@@ -182,7 +183,7 @@ function createVisibleMachine(): {
     let fhRun = 0;
     let fhCharCount = 0;
     let fhItems: FenceHeadItem[] = [];
-    let fhOverflowNotFence = false;
+    let fhOverflowInDelim = false;
 
     let replaying = false;
 
@@ -208,7 +209,7 @@ function createVisibleMachine(): {
         fhRun = 0;
         fhCharCount = 0;
         fhItems = [];
-        fhOverflowNotFence = false;
+        fhOverflowInDelim = false;
     };
 
     const fhEmitUnemitted = (): void => {
@@ -291,6 +292,7 @@ function createVisibleMachine(): {
                 if (ch === " " || ch === "\t" || ch === "\f" || ch === "\v") {
                     dfaState = "attrs";
                     dfaAttrLen = 0;
+                    dfaPrevSlash = false;
                     return;
                 }
                 if (ch === "<") {
@@ -301,18 +303,33 @@ function createVisibleMachine(): {
                 return;
             case "attrs":
                 if (ch === ">") {
-                    openAcpPending = true;
-                    openAcpAge = 0;
+                    if (!dfaPrevSlash) {
+                        openAcpPending = true;
+                        openAcpAge = 0;
+                    }
+                    dfaPrevSlash = false;
                     dfaState = "idle";
+                    return;
+                }
+                if (ch === "<") {
+                    // A new "<" inside an attribute run starts a fresh
+                    // candidate tag instead of swallowing its ">" (which
+                    // would misclassify a follow-up closing tag as paired).
+                    dfaState = "lt";
+                    dfaPrevSlash = false;
                     return;
                 }
                 if (ch === "\r" || ch === "\n") {
                     dfaState = "idle";
+                    dfaPrevSlash = false;
                     return;
                 }
                 dfaAttrLen++;
                 if (dfaAttrLen > OPEN_ACP_MAX_ATTRS) {
-                    dfaState = ch === "<" ? "lt" : "idle";
+                    dfaState = "idle";
+                    dfaPrevSlash = false;
+                } else {
+                    dfaPrevSlash = ch === "/";
                 }
                 return;
         }
@@ -345,7 +362,7 @@ function createVisibleMachine(): {
         enterFenceFromHead();
     };
 
-    const fhStartOverflow = (ch: string, src: Src, canEmit: boolean): void => {
+    const fhStartOverflow = (ch: string, src: Src, canEmit: boolean, fromDelim: boolean): void => {
         // Zero streaming starvation: release held bytes immediately and keep
         // tracking the line read-only until the newline.
         if (nlHeld.length > 0) {
@@ -354,10 +371,17 @@ function createVisibleMachine(): {
         }
         nlCount = 0;
         fhEmitUnemitted();
-        if (src === "u" && canEmit) emit(ch);
         fhItems = [];
         fhPhase = "overflow";
-        fhOverflowNotFence = fhChar === "`" && ch === "`";
+        fhOverflowInDelim = fromDelim;
+        if (fromDelim) {
+            if (src === "u" && canEmit) emit(ch);
+        } else {
+            // The char that triggers overflow is an info-string char: route it
+            // through the visible tag path so a closing tag starting right at
+            // the boundary is still observed.
+            processTaggedChar(ch, src, canEmit);
+        }
     };
 
     const resolveTickRun = (): void => {
@@ -430,6 +454,7 @@ function createVisibleMachine(): {
         inlineChars = 0;
         tickRunCount = 0;
         dfaState = "idle";
+        dfaPrevSlash = false;
         nlCount++;
         if (cr && cr.src === "u" && cr.emit && src === "u" && canEmit) {
             nlHeld += "\r\n";
@@ -446,22 +471,62 @@ function createVisibleMachine(): {
         }
     };
 
+    /** Visible-char tag path shared by normal stepChar() and the bounded
+     *  fence-head overflow path: passive open-tag observation + closing-tag
+     *  matching, emitting each non-tag byte exactly once. */
+    const processTaggedChar = (ch: string, src: Src, canEmit: boolean): void => {
+        noteVisible(ch);
+        if (tagBuf.length > 0) {
+            const cand = (tagBuf + ch).toLowerCase();
+            if (SYS_CLOSE_LC.startsWith(cand) || ACP_CLOSE_LC.startsWith(cand)) {
+                tagBuf += ch;
+                if (src === "u" && canEmit) tagPending += ch;
+                if (cand === SYS_CLOSE_LC) completeClosingTag("sys");
+                else if (cand === ACP_CLOSE_LC) completeClosingTag("acp");
+                return;
+            }
+            flushTagPrefix();
+        }
+        if (ch === "<") {
+            tagBuf = "<";
+            if (src === "u" && canEmit) tagPending = "<";
+            return;
+        }
+        if (src === "u" && canEmit) emit(ch);
+    };
+
     const stepFenceHead = (ch: string, src: Src, canEmit: boolean): void => {
         if (fhPhase === "overflow") {
             if (ch === "\n") {
-                if (fhChar === "`" && fhOverflowNotFence) {
-                    fhReset();
-                    handleNewline(src, canEmit, null);
-                    return;
-                }
+                flushTagPrefix();
                 if (src === "u" && canEmit) emit("\n");
                 nlHeld = "";
                 nlCount = 0;
                 enterFenceFromHead();
                 return;
             }
-            if (fhChar === "`" && ch === "`") fhOverflowNotFence = true;
-            if (src === "u" && canEmit) emit(ch);
+            if (fhOverflowInDelim) {
+                if (ch === fhChar) {
+                    fhRun++;
+                    if (src === "u" && canEmit) emit(ch);
+                    return;
+                }
+                fhOverflowInDelim = false;
+            }
+            if (fhChar === "`" && ch === "`") {
+                // A backtick once the delimiter run has ended disproves the
+                // backtick fence. Emit it through the normal visible tag path
+                // (do NOT open an inline code span that would blind the rest
+                // of the malformed fence-head line) and let the remaining
+                // chars flow through stepChar().
+                fhReset();
+                atLineStart = false;
+                processTaggedChar(ch, src, canEmit);
+                return;
+            }
+            // Long info string still streaming: keep tag detection alive so a
+            // no-newline line cannot blind the forged-closing-tag rules.
+            processTaggedChar(ch, src, canEmit);
             return;
         }
         if (fhPhase === "spaces") {
@@ -499,7 +564,7 @@ function createVisibleMachine(): {
                 fhRun++;
                 fhCharCount++;
                 if (fhCharCount > MAX_FENCE_HEAD_CHARS) {
-                    fhStartOverflow(ch, src, canEmit);
+                    fhStartOverflow(ch, src, canEmit, true);
                     return;
                 }
                 fhItems.push(makeItem(ch, src, canEmit));
@@ -520,7 +585,7 @@ function createVisibleMachine(): {
             fhPhase = "info";
             fhCharCount++;
             if (fhCharCount > MAX_FENCE_HEAD_CHARS) {
-                fhStartOverflow(ch, src, canEmit);
+                fhStartOverflow(ch, src, canEmit, false);
                 return;
             }
             fhItems.push(makeItem(ch, src, canEmit));
@@ -541,7 +606,7 @@ function createVisibleMachine(): {
         }
         fhCharCount++;
         if (fhCharCount > MAX_FENCE_HEAD_CHARS) {
-            fhStartOverflow(ch, src, canEmit);
+            fhStartOverflow(ch, src, canEmit, false);
             return;
         }
         fhItems.push(makeItem(ch, src, canEmit));
@@ -601,7 +666,7 @@ function createVisibleMachine(): {
                 fhRun = 0;
                 fhCharCount = 1;
                 fhItems = [makeItem(ch, src, canEmit)];
-                fhOverflowNotFence = false;
+                fhOverflowInDelim = false;
                 return;
             }
             if (ch === "`" || ch === "~") {
@@ -610,7 +675,7 @@ function createVisibleMachine(): {
                 fhRun = 1;
                 fhCharCount = 1;
                 fhItems = [makeItem(ch, src, canEmit)];
-                fhOverflowNotFence = false;
+                fhOverflowInDelim = false;
                 return;
             }
         }
@@ -673,24 +738,7 @@ function createVisibleMachine(): {
 
         // 7. Outside fences and inline backticks: passive open-tag observer +
         //    closing-tag matcher.
-        noteVisible(ch);
-        if (tagBuf.length > 0) {
-            const cand = (tagBuf + ch).toLowerCase();
-            if (SYS_CLOSE_LC.startsWith(cand) || ACP_CLOSE_LC.startsWith(cand)) {
-                tagBuf += ch;
-                if (src === "u" && canEmit) tagPending += ch;
-                if (cand === SYS_CLOSE_LC) completeClosingTag("sys");
-                else if (cand === ACP_CLOSE_LC) completeClosingTag("acp");
-                return;
-            }
-            flushTagPrefix();
-        }
-        if (ch === "<") {
-            tagBuf = "<";
-            if (src === "u" && canEmit) tagPending = "<";
-            return;
-        }
-        if (src === "u" && canEmit) emit(ch);
+        processTaggedChar(ch, src, canEmit);
     };
 
     return {
@@ -733,6 +781,12 @@ function createVisibleMachine(): {
                 const cr = crHeld;
                 crHeld = "";
                 if (cr.src === "u" && cr.emit) emit("\r");
+                atLineStart = false;
+                inlineTickCount = 0;
+                inlineChars = 0;
+                tickRunCount = 0;
+                dfaState = "idle";
+                dfaPrevSlash = false;
             }
             if (tagPending.length > 0) {
                 emit(tagPending);
@@ -765,6 +819,7 @@ function createVisibleMachine(): {
                 inlineChars = 0;
                 tickRunCount = 0;
                 dfaState = "idle";
+                dfaPrevSlash = false;
             }
             flushTagPrefix();
             if (nlHeld.length > 0) {
@@ -797,6 +852,7 @@ function createThinkingScanner(): {
     let pending = "";
     let lineBuf = "";
     let lineOverflow = false;
+    let lineOverflowSawTick = false;
     let inFence = false;
     let fenceChar = "";
     let fenceLen = 0;
@@ -814,7 +870,10 @@ function createThinkingScanner(): {
 
     const appendLine = (ch: string): void => {
         if (lineBuf.length < MAX_LINE_SCAN_CHARS) lineBuf += ch;
-        else lineOverflow = true;
+        else {
+            lineOverflow = true;
+            if (ch === "`") lineOverflowSawTick = true;
+        }
     };
 
     const finishLine = (line: string, fromLineStart: boolean): boolean => {
@@ -830,7 +889,7 @@ function createThinkingScanner(): {
             return true;
         }
         const head = classifyFenceHead(line, 0, true);
-        if (head.kind === "fence") {
+        if (head.kind === "fence" && !(head.char === "`" && lineOverflowSawTick)) {
             inFence = true;
             fenceChar = head.char;
             fenceLen = head.len;
@@ -862,6 +921,7 @@ function createThinkingScanner(): {
                     lineBuf = "";
                     const fenceLine = finishLine(line, true);
                     lineOverflow = false;
+                    lineOverflowSawTick = false;
                     i += 2;
                     if (tripped) break;
                     if (!inFence && !fenceLine) {
@@ -887,6 +947,7 @@ function createThinkingScanner(): {
                 lineBuf = "";
                 const fenceLine = finishLine(line, true);
                 lineOverflow = false;
+                lineOverflowSawTick = false;
                 i++;
                 if (tripped) break;
                 if (!inFence && !fenceLine) {
@@ -910,6 +971,7 @@ function createThinkingScanner(): {
             pending = "";
             lineBuf = "";
             lineOverflow = false;
+            lineOverflowSawTick = false;
             return hitOf();
         }
         pending = s.slice(i);
@@ -920,6 +982,7 @@ function createThinkingScanner(): {
             pending = "";
             lineBuf = "";
             lineOverflow = false;
+            lineOverflowSawTick = false;
             if (tripped) return hitOf();
         }
         return { tripped: false };

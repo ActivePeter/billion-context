@@ -1339,12 +1339,13 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                     // An attested imitation (swallowReleases=false) discards
                     // whatever the body is.
                     const inner = combined.slice(0, span.start);
-                    if (inner === "" && swallowReleases) {
-                        // v4 A-M1: cross-chunk empty-body acp pair is a
-                        // clean paired tag with no body. Drop the whole pair and
-                        // keep the line-start state from when the swallow began
-                        // (batch PAIRED on an empty body is not ref-only: it
-                        // neither eats a newline nor clears line start).
+                    if (/^\s*$/.test(inner) && swallowReleases) {
+                        // v4 A-M1/A-N2: cross-chunk whitespace-only (or empty)
+                        // acp pair is a clean paired tag with no ref body. Drop
+                        // the whole pair and keep the line-start state from when
+                        // the swallow began (batch PAIRED on an empty/whitespace
+                        // body is not ref-only: it neither eats a newline nor
+                        // clears line start).
                         dropSwallowSpan(combined.slice(0, span.end));
                         buf = combined.slice(span.end);
                         lineStartForPair = swallowStartedAtLineStart;

@@ -1291,6 +1291,9 @@ test("Fix 1A v4: B-C3 line-start tracking across drops + A-M1 split empty-body p
         { label: "B-C3 orphan close then PAIRED", input: `A\n${CLOSE}${pair}\nHello`, expected: "A\n\nHello" },
         // A-M1: split empty-body pair preserves line start for the next pair.
         { label: "A-M1 split empty-body then PAIRED", input: `${emptyOpen}${pair}\nhello`, expected: "hello" },
+        // A-N2: whitespace-only body pair at line start preserves line start
+        // for the next pair and matches batch/streaming byte-for-byte.
+        { label: "A-N2 whitespace-only body pair then PAIRED", input: `A\n${attrs}\x3e   ${CLOSE}${pair}\nHello`, expected: "A\nHello" },
     ];
     for (const c of cases) {
         assertStreamBatchParity(c.input, c.expected, c.label);

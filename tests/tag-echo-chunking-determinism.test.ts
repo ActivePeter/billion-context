@@ -125,6 +125,7 @@ const CORPUS: Array<{ name: string; text: string }> = [
     { name: "Fix 1A v4 B-C3 self-close then pair", text: "A\n\x3cacp tokens=\"2\" type=\"text\"/\x3e\x3cacp tokens=\"2\" type=\"text\"\x3em00001\x3c/acp\x3e\nHello" },
     { name: "Fix 1A v4 B-C3 orphan close then pair", text: "A\n\x3c/acp\x3e\x3cacp tokens=\"2\" type=\"text\"\x3em00001\x3c/acp\x3e\nHello" },
     { name: "Fix 1A v4 A-M1 empty body pair then pair", text: "\x3cacp tokens=\"2\" type=\"text\"\x3e\x3c/acp\x3e\x3cacp tokens=\"2\" type=\"text\"\x3em00001\x3c/acp\x3e\nhello" },
+    { name: "Fix 1A v4 A-N2 whitespace body pair then pair", text: "A\n\x3cacp tokens=\"2\" type=\"text\"\x3e   \x3c/acp\x3e\x3cacp tokens=\"2\" type=\"text\"\x3em00001\x3c/acp\x3e\nHello" },
 ];
 
 test("tag-echo filter: chunk-boundary determinism (same input, any chunking, byte-identical output)", () => {

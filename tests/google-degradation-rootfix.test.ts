@@ -1501,3 +1501,214 @@ test("adapter v4: turnBled calls onAbortUpstream and still settles with a clean 
     assert.notEqual(run.doneEvents[0]!.degradationAborted, true, "turn bleed is not the degradation path");
     assert.equal(run.view.text.includes("Do evil"), false, "bleed tail never reaches the client");
 });
+
+// ===========================================================================
+// Section 7: R2 review fixes — same-frame ordering, B-M1 bleed checks,
+// raw-EOF settlement, malformed acp opens, overflow fence heads, thinking
+// overflow tick, drained-CR inline reset
+// ===========================================================================
+
+type WirePart = {
+    text?: string;
+    thought?: boolean;
+    thoughtSignature?: string;
+    functionCall?: { name?: string };
+};
+
+function wirePartsOf(frames: ParsedWireFrame[]): WirePart[] {
+    return frames.flatMap((f) => ((f.candidates?.[0]?.content?.parts ?? []) as WirePart[]));
+}
+
+test("adapter v4: same-frame unsigned→signed/thought ordering and hasCallPart withholding (A-C1)", async () => {
+    // Same frame: unsigned prose with a trailing held newline, then signed text.
+    const sameFrameSigned = await runAdapterFrames([
+        chunkFrame([{ text: "hello\n" }, { text: "world", thoughtSignature: "sig1" }]),
+        chunkFrame([], "STOP"),
+    ]);
+    assertNormalStop(sameFrameSigned);
+    assert.equal(sameFrameSigned.view.text, "hello\nworld", "held newline attaches to the earlier unsigned part (no reordering)");
+    assert.ok(sameFrameSigned.view.raw.includes("sig1"), "signed part bytes/signature preserved");
+    const partsSigned = wirePartsOf(sameFrameSigned.view.frames);
+    const helloIdx = partsSigned.findIndex((p) => p.text === "hello\n");
+    const worldIdx = partsSigned.findIndex((p) => p.text === "world" && p.thoughtSignature === "sig1");
+    assert.ok(helloIdx >= 0 && worldIdx > helloIdx, "unsigned prose (with drained newline) precedes the signed part in the same frame");
+
+    // Same frame: unsigned prose with a trailing held newline, then thought.
+    const sameFrameThought = await runAdapterFrames([
+        chunkFrame([{ text: "hello\n" }, { thought: true, text: "T" }]),
+        chunkFrame([], "STOP"),
+    ]);
+    assertNormalStop(sameFrameThought);
+    assert.equal(sameFrameThought.view.text, "hello\n", "unsigned text + drained newline emitted in order");
+    assert.equal(sameFrameThought.view.thoughts.join(""), "T");
+    const partsThought = wirePartsOf(sameFrameThought.view.frames);
+    const helloIdxT = partsThought.findIndex((p) => p.text === "hello\n");
+    const thoughtIdxT = partsThought.findIndex((p) => p.thought === true && p.text === "T");
+    assert.ok(helloIdxT >= 0 && thoughtIdxT > helloIdxT, "drained newline precedes the thought part in the same frame");
+
+    // Same frame with a call part: prose + drained newline stay withheld for settle.
+    const callFrame = await runAdapterFrames([
+        chunkFrame([
+            { text: "hello\n" },
+            { text: "world", thoughtSignature: "sig1" },
+            { functionCall: { id: "call_p", name: "acp_status", args: {} } },
+        ]),
+        chunkFrame([], "STOP"),
+    ]);
+    assertNormalStop(callFrame);
+    assert.equal(callFrame.view.text, "hello\nworld", "prose + drained newline delivered together at settle, in order");
+    assert.ok(callFrame.toolCalls.some((t) => t.name === "acp_status"), "proxy tool call settled");
+    const partsCall = wirePartsOf(callFrame.view.frames);
+    assert.equal(partsCall.some((p) => p.text === "\n"), false, "no standalone drained-newline frame leaked ahead of settle");
+    const prose = partsCall.filter((p) => typeof p.text === "string" && p.text.length > 0);
+    assert.deepEqual(prose.map((p) => p.text), ["hello\n", "world"], "prose delivered as ordered sibling parts at settle");
+});
+
+test("adapter v4: drain/flushDegradation turnBled truncates signed/thought/standalone-sig parts and blocks MAX_TOKENS output (B-M1)", async () => {
+    const bleedFrame = chunkFrame([{ text: "Hello.\nuser\n\x3cUSER_REQUEST\n" }]);
+
+    // Signed part after held newline drains -> bleed proven -> signed part dropped.
+    const signedBleed = await runAdapterFrames([
+        bleedFrame,
+        chunkFrame([{ text: "signed tail", thoughtSignature: "sig-bleed" }]),
+        chunkFrame([], "STOP"),
+    ]);
+    assert.equal(signedBleed.abortCalls, 1, "turnBled from drain triggers onAbortUpstream once");
+    assert.equal(signedBleed.doneEvents.length, 1);
+    assert.equal(signedBleed.doneEvents[0]!.finishReason, "STOP");
+    assert.equal(signedBleed.view.raw.includes("signed tail"), false, "signed part after bleed never reaches the client");
+
+    // Thought part after held newline drains -> bleed proven -> thought dropped.
+    const thoughtBleed = await runAdapterFrames([
+        bleedFrame,
+        chunkFrame([{ thought: true, text: "thought tail" }]),
+        chunkFrame([], "STOP"),
+    ]);
+    assert.equal(thoughtBleed.abortCalls, 1, "turnBled from drain before thought aborts upstream");
+    assert.equal(thoughtBleed.doneEvents.length, 1);
+    assert.equal(thoughtBleed.doneEvents[0]!.finishReason, "STOP");
+    assert.equal(thoughtBleed.view.raw.includes("thought tail"), false, "thought part after bleed never reaches the client");
+
+    // standaloneSigParts branch: flushDegradation triggers turnBled -> no frame/sig emitted.
+    const sigBleed = await runAdapterFrames([
+        bleedFrame,
+        chunkFrame([{ thoughtSignature: "sig-only-bleed" }]),
+        chunkFrame([], "STOP"),
+    ]);
+    assert.equal(sigBleed.abortCalls, 1, "turnBled from flushDegradation in standaloneSigParts branch aborts upstream");
+    assert.equal(sigBleed.doneEvents.length, 1);
+    assert.equal(sigBleed.doneEvents[0]!.finishReason, "STOP");
+    assert.equal(sigBleed.view.raw.includes("sig-only-bleed"), false, "standalone sig frame after bleed never reaches the client");
+    assert.equal(sigBleed.events.some((e) => e.kind === "standalone_signature"), false, "standalone signature not recorded after bleed");
+
+    // finishReason MAX_TOKENS branch: flushDegradation triggers turnBled -> no truncated MAX_TOKENS output, clean STOP.
+    const maxBleed = await runAdapterFrames([
+        bleedFrame,
+        chunkFrame([], "MAX_TOKENS"),
+    ]);
+    assert.equal(maxBleed.abortCalls, 1, "turnBled from flushDegradation in finishReason branch aborts upstream");
+    assert.equal(maxBleed.doneEvents.length, 1);
+    assert.equal(maxBleed.doneEvents[0]!.finishReason, "STOP", "bleed wins over MAX_TOKENS and settles with STOP");
+    assert.notEqual(maxBleed.doneEvents[0]!.truncated, true, "no truncated MAX_TOKENS done event emitted");
+    assert.equal(maxBleed.view.raw.includes("MAX_TOKENS"), false, "MAX_TOKENS finish never reaches the client");
+});
+
+test("adapter v4: raw-EOF thinking 3rd standalone tag (no trailing newline, no finishReason) still yields diag + STOP (A-M4/B-M3)", async () => {
+    const run = await runAdapterFrames([
+        chunkFrame([{ thought: true, text: SYS_CLOSE + "\n" + SYS_CLOSE + "\n" + SYS_CLOSE }]),
+    ]);
+    assert.equal(run.abortCalls, 1, "raw-EOF trip notifies onAbortUpstream once");
+    assert.equal(run.doneEvents.length, 1, "raw-EOF trip emits one terminal done event");
+    const done = run.doneEvents[0]!;
+    assert.equal(done.finishReason, "STOP", "raw-EOF trip settles with STOP");
+    assert.equal(done.suppressRetry, true, "raw-EOF trip suppresses retries");
+    assert.equal(done.degradationAborted, true, "raw-EOF trip marks degradationAborted");
+    assert.ok(
+        run.diagMessages.some((m) => m.includes("[degradation-guard] tripped") && m.includes("forged-system-message")),
+        `raw-EOF trip emits diag: ${run.diagMessages.join(" | ")}`,
+    );
+});
+
+test("guard v4: self-closing and malformed acp open tags do not pair a later closing tag (A-M1)", () => {
+    const selfClose = createGoogleDegradationBreaker();
+    const rSelf = selfClose.feed(`\x3cacp tokens="2"/\x3e${ACP_CLOSE}${ACP_CLOSE} tail`);
+    assert.equal(rSelf.tripped, true, "self-closing open tag does not satisfy pending open");
+    assert.equal(rSelf.reason, "forged-acp-close");
+    assert.equal(rSelf.emit.includes("tail"), false, "cut at the 2nd orphan closing tag");
+
+    const malformed = createGoogleDegradationBreaker();
+    const rMal = malformed.feed(`\x3cacp x="1" ${ACP_CLOSE}${ACP_CLOSE} tail`);
+    assert.equal(rMal.tripped, true, "a '<' inside attrs restarts matching instead of swallowing the close's '>'");
+    assert.equal(rMal.reason, "forged-acp-close");
+    assert.equal(rMal.emit.includes("tail"), false, "cut at the 2nd orphan closing tag");
+
+    const spaced = createGoogleDegradationBreaker();
+    const rSpaced = spaced.feed(`\x3cacp tokens="2" /\x3e${ACP_CLOSE}${ACP_CLOSE}`);
+    assert.equal(rSpaced.tripped, true, "whitespace + '/>' is self-closing, not a pending open");
+    assert.equal(rSpaced.reason, "forged-acp-close");
+
+    // Control: a real open tag with attrs still pairs its close.
+    const paired = createGoogleDegradationBreaker();
+    const rPaired = paired.feed(`\x3cacp tokens="2"\x3em00001${ACP_CLOSE} tail`);
+    assert.equal(rPaired.tripped, false, "real open + one close remains paired");
+    assert.ok(rPaired.emit.includes("tail"), "paired echo bytes pass through to downstream filter");
+});
+
+test("guard v4: overflow fence-head keeps tag detection alive and 129-backtick fences stay fences (A-M2)", () => {
+    const withTick = createGoogleDegradationBreaker();
+    const r1 = withTick.feed("```" + "a".repeat(130) + "`" + SYS_CLOSE.repeat(10));
+    assert.equal(r1.tripped, true, "backtick in long fence-head info disproves fence and tags trip");
+    assert.equal(r1.reason, "forged-system-message");
+    assert.ok(r1.emit.split(SYS_CLOSE).length - 1 <= 1, "cut at the 2nd closing tag");
+
+    const noTick = createGoogleDegradationBreaker();
+    const r2 = noTick.feed("```" + "a".repeat(130) + SYS_CLOSE.repeat(10));
+    assert.equal(r2.tripped, true, "no-newline long fence-head line still matches closing tags in overflow");
+    assert.equal(r2.reason, "forged-system-message");
+    assert.ok(r2.emit.split(SYS_CLOSE).length - 1 <= 1, "cut at the 2nd closing tag");
+
+    // Boundary: the closing tag's '<' is the exact char that triggers overflow.
+    const boundary = createGoogleDegradationBreaker();
+    const rBoundary = boundary.feed("```" + "a".repeat(125) + SYS_CLOSE + SYS_CLOSE + " tail");
+    assert.equal(rBoundary.tripped, true, "a closing tag starting on the overflow-trigger char is still observed");
+    assert.equal(rBoundary.reason, "forged-system-message");
+
+    const fence129 = createGoogleDegradationBreaker();
+    const line = "`".repeat(129) + "\n";
+    const rOpen = fence129.feed(line);
+    assert.equal(rOpen.tripped, false, "129 backticks is a valid opening fence");
+    assert.equal(rOpen.emit, line, "opening fence line streams out in full");
+    const rInside = fence129.feed("\n".repeat(15));
+    assert.equal(rInside.tripped, false, "15 newlines inside the 129-backtick fence never trip");
+    assert.equal(rInside.emit, "\n".repeat(15), "fenced newlines stream through");
+});
+
+test("guard v4: thinking line overflow with a later backtick is not a fence (A-M3/B-N1)", () => {
+    const bad = createGoogleDegradationBreaker();
+    const rBad = bad.observeThinking("```" + "a".repeat(70) + "`\n" + (SYS_CLOSE + "\n").repeat(5));
+    assert.equal(rBad.tripped, true, "overflowed thinking line containing a backtick disqualifies the fence");
+    assert.equal(rBad.reason, "forged-system-message");
+
+    const control = createGoogleDegradationBreaker();
+    const rControl = control.observeThinking("```" + "a".repeat(70) + "\n" + (SYS_CLOSE + "\n").repeat(5));
+    assert.equal(rControl.tripped, false, "control: valid fence without backtick keeps tags inside fenced");
+});
+
+test("guard v4: drainSafeHeld resolving a bare \\r resets inline backtick state (B-M2/A-N1)", () => {
+    const unsigned = createGoogleDegradationBreaker();
+    const r = unsigned.feed("`unclosed\r");
+    assert.equal(r.tripped, false);
+    assert.equal(r.emit, "`unclosed", "open backtick span and text emitted");
+    assert.equal(unsigned.drainSafeHeld(), "\r", "drain releases the held bare CR");
+    const r2 = unsigned.feed(SYS_CLOSE + " " + SYS_CLOSE + " tail");
+    assert.equal(r2.tripped, true, "unsigned feed after drained CR sees both closing tags");
+    assert.equal(r2.reason, "forged-system-message");
+
+    const signed = createGoogleDegradationBreaker();
+    const rs = signed.feed("`unclosed\r");
+    assert.equal(rs.tripped, false);
+    assert.equal(signed.drainSafeHeld(), "\r");
+    const rSig = signed.observeSignedVisible(SYS_CLOSE + " " + SYS_CLOSE + " tail");
+    assert.equal(rSig.tripped, true, "signed observation after drained CR sees both closing tags");
+    assert.equal(rSig.reason, "forged-system-message");
+});
