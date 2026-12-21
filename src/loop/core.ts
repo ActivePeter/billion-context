@@ -1414,6 +1414,10 @@ export async function* runCompressLoop(
             // degenerate — zero visible output, no tool call — so nothing will retry it.
             // The host nudge is the only remaining safety net; make the fleet able to
             // count these pass-throughs.
+            // Degradation-aborted rounds ended with a clean STOP (suppressRetry),
+            // so this pass-through is not a retry-budget failure — keep it out of
+            // the DOUBLE-degenerate counter.
+            const degradeStop = suppressRetry || degradationAborted;
             if (
                 degenerateRetried &&
                 sawDone &&
@@ -1425,7 +1429,8 @@ export async function* runCompressLoop(
                 finishReason !== "error" &&
                 assistantText.trim().length === 0 &&
                 calls.length === 0 &&
-                !signal?.aborted
+                !signal?.aborted &&
+                !degradeStop
             ) {
                 loggerLog("warn", `[acp-loop] degenerate-turn DOUBLE-degenerate: degenerate terminal turn after the per-request retry budget was already spent, round ${round} (session ${ctx.session.id}) — passing through; host nudge is the remaining safety net (#732 follow-up)`);
             }
@@ -1480,6 +1485,19 @@ export async function* runCompressLoop(
                     continue;
                 }
                 if (isProxyToolFor(call.name, ctx.session, ctx.config)) {
+                    if (degradationAborted) {
+                        // The Google degradation guard already aborted the
+                        // upstream and ended this round with a clean STOP;
+                        // the call tail belongs to the degenerate turn. Do not
+                        // execute the proxy tool, emit its marker, or touch
+                        // pendingRetrievals / folded state / compress credit
+                        // (all of which ride on proxyResults), while real
+                        // client tool calls already forwarded stay intact.
+                        const msg = `[acp-loop] round ${round}: degradation-aborted turn — skipping proxy tool ${call.name} (session ${ctx.session.id}, id=${call.callId || "-"})`;
+                        ctx.log(msg);
+                        loggerLog("warn", msg);
+                        continue;
+                    }
                     let parsedArgs: Record<string, unknown>;
                     let rawArgs: string | undefined;
                     try {

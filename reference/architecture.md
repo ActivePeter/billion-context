@@ -223,6 +223,7 @@ billion-context/
 │   │   ├── adapter-responses.ts  #   Responses API adapter (+ over-long id healing)
 │   │   ├── adapter-google.ts     #   Google wire adapter
 │   │   ├── cache-control.ts      #   Explicit Anthropic cache_control breakpoints (#1637)
+│   │   ├── google-degradation-guard.ts # Google SSE semantic degradation breaker (snowball / forged closing tags)
 │   │   └── tag-echo-filter.ts    #   Streaming-safe stripper for model-echoed render tags (#206); tool args byte-exact
 │   ├── agent/                    # Thin agent-side plugins (per-host, each with a -native variant)
 │   │   ├── shared.ts             #   Host plan/bootstrap shared helpers (BILLION_CONTEXT_PLUGIN gate)

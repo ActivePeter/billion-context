@@ -1129,9 +1129,12 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
      *  want_nl waits for the first byte; saw_cr holds a consumed `\r` until
      *  the next byte proves `\n` (eaten) or not (the `\r` is emitted). */
     let pendingEatNl: "none" | "want_nl" | "saw_cr" = "none";
-    const isLineStartAt = (out: string, buf: string, idx: number): boolean => {
+    const isLineStartAt = (buf: string, idx: number): boolean => {
         if (idx > 0) return buf[idx - 1] === "\n";
-        if (out.length > 0) return out[out.length - 1] === "\n";
+        // idx === 0: trust lineStartForPair (kept exact by appendOut + every
+        // drop site); NEVER look back at out[out.length - 1] — out may contain
+        // bytes emitted earlier in this same buffer whose tail no longer
+        // reflects a drop that happened after them (B-C3).
         return lineStartForPair;
     };
     let droppedAny = false;
@@ -1230,6 +1233,14 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
         let buf = preHeld + input;
         preHeld = "";
         let out = "";
+        // v4 B-C3: every visible append to out immediately updates
+        // lineStartForPair so it stays exact across chunk boundaries and
+        // tcHold; no post-hoc tail overwrites in push()/flush().
+        const appendOut = (s: string): void => {
+            if (s.length === 0) return;
+            out += s;
+            lineStartForPair = s[s.length - 1] === "\n";
+        };
         for (;;) {
             if (!swallowUntilClose && pendingEatNl !== "none" && buf.length > 0) {
                 if (pendingEatNl === "want_nl") {
@@ -1251,8 +1262,7 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                         pendingEatNl = "none";
                         continue;
                     }
-                    out += "\r";
-                    lineStartForPair = false;
+                    appendOut("\r");
                     pendingEatNl = "none";
                 }
             }
@@ -1311,7 +1321,7 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                         const d = degenCloseAfterRef(combined);
                         const term = span !== null ? span.start : d !== null ? d.start : -1;
                         if (term === -1 || o.index < term) {
-                            out += stripDeadRefCloses(combined.slice(0, o.index), true);
+                            appendOut(stripDeadRefCloses(combined.slice(0, o.index), true));
                             dropSwallowSpan(o[0]);
                             lineStartForPair = false;
                             swallowed = "";
@@ -1329,6 +1339,20 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                     // An attested imitation (swallowReleases=false) discards
                     // whatever the body is.
                     const inner = combined.slice(0, span.start);
+                    if (inner === "" && swallowReleases) {
+                        // v4 A-M1: cross-chunk empty-body acp pair is a
+                        // clean paired tag with no body. Drop the whole pair and
+                        // keep the line-start state from when the swallow began
+                        // (batch PAIRED on an empty body is not ref-only: it
+                        // neither eats a newline nor clears line start).
+                        dropSwallowSpan(combined.slice(0, span.end));
+                        buf = combined.slice(span.end);
+                        lineStartForPair = swallowStartedAtLineStart;
+                        swallowed = "";
+                        swallowUntilClose = false;
+                        swallowStartedAtLineStart = false;
+                        continue;
+                    }
                     if (REFS_ONLY.test(inner) || !swallowReleases) {
                         dropSwallowSpan(combined.slice(0, span.end));
                         buf = combined.slice(span.end);
@@ -1351,7 +1375,7 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                         // the close for content that arrived before it.
                         const t = TRUNC_OPEN.exec(inner);
                         if (t !== null) {
-                            out += stripDeadRefCloses(inner.slice(0, t.index));
+                            appendOut(stripDeadRefCloses(inner.slice(0, t.index)));
                             dropSwallowSpan(combined.slice(t.index, span.end), false, true);
                             buf = combined.slice(span.end);
                         } else {
@@ -1474,7 +1498,7 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                 // settled dead unit out of the prose before it, and kill any
                 // settle held pending a tail that just completed into it
                 // (#4164).
-                out += stripDeadRefCloses(buf.slice(0, broken.index));
+                appendOut(stripDeadRefCloses(buf.slice(0, broken.index)));
                 lineStartForPair = false;
                 swallowStartedAtLineStart = false;
                 buf = buf.slice(broken.index + broken[0].length);
@@ -1521,10 +1545,10 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                         held = t[0];
                         if (definite) {
                             preHeld = "";
-                            out += stripDeadRefCloses(rawPre, true);
+                            appendOut(stripDeadRefCloses(rawPre, true));
                         } else {
                             preHeld = deadUnitIn(rawPre) ? rawPre : "";
-                            if (preHeld === "") out += rawPre;
+                            if (preHeld === "") appendOut(rawPre);
                         }
                     } else if (definite) {
                         drop(t[0]);
@@ -1533,12 +1557,12 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                         // though its drop was only just recorded — force the
                         // gate or a settled unit ahead of it leaks raw.
                         preHeld = "";
-                        out += stripDeadRefCloses(rawPre, true);
+                        appendOut(stripDeadRefCloses(rawPre, true));
                     } else {
                         // Same release-as-prose semantics as the short path:
                         // a settled dead unit dies when an echo is attested.
                         preHeld = "";
-                        out += stripDeadRefCloses(buf);
+                        appendOut(stripDeadRefCloses(buf));
                     }
                 } else {
                     // #2862: release as prose, minus any dead ref-close unit
@@ -1548,7 +1572,7 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                     const rel = stripDeadRefCloses(buf);
                     const resolved = rel;
                     if (onResidueWarn && containsEchoResidue(resolved)) onResidueWarn(resolved);
-                    out += resolved;
+                    appendOut(resolved);
                 }
                 break;
             }
@@ -1556,8 +1580,8 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
             // though its drop has not been recorded yet — force the gate for
             // the prose released ahead of it, and kill any settle held pending
             // the tail that just completed into this tag (#4164).
-            const matchAtLineStart = isLineStartAt(out, buf, m.index);
-            out += stripDeadRefCloses(buf.slice(0, m.index), true);
+            const matchAtLineStart = isLineStartAt(buf, m.index);
+            appendOut(stripDeadRefCloses(buf.slice(0, m.index), true));
             buf = buf.slice(m.index + m[0].length);
             // A PAIRED match is by definition a complete open+content+close
             // span — only a LONE_OPEN leaves the stream mid-tag and needs to
@@ -1651,17 +1675,13 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                 const chunk = held;
                 held = "";
                 const r = process(chunk);
-                if (r.length > 0) lineStartForPair = r[r.length - 1] === "\n";
                 outputChars += r.length;
                 return r;
             }
             const chunk = held + delta;
             held = "";
             const r = process(chunk);
-            if (r.length > 0) {
-                lastEmitted = r[r.length - 1];
-                lineStartForPair = r[r.length - 1] === "\n";
-            }
+            if (r.length > 0) lastEmitted = r[r.length - 1];
             outputChars += r.length;
             return r;
         },
@@ -1747,10 +1767,7 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                         let prev = "";
                         for (let guard = 0; ; guard++) {
                             const emitted = process(payload);
-                            if (emitted.length > 0) {
-                                lastEmitted = emitted[emitted.length - 1];
-                                lineStartForPair = emitted[emitted.length - 1] === "\n";
-                            }
+                            if (emitted.length > 0) lastEmitted = emitted[emitted.length - 1];
                             r += emitted;
                             payload = preHeld + swallowed + held;
                             preHeld = "";

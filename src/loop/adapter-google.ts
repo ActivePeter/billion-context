@@ -654,8 +654,40 @@ export function createGoogleAdapter(
                 }
                 return true;
             };
+            let sawThinkingSinceFlush = false;
+            let inThinkingRun = false;
+            // Held safe unsigned bytes (e.g. a trailing newline run at the end
+            // of an unsigned part) must reach the wire IN ORDER before a
+            // thought or signed part switches channels — the breaker keeps its
+            // counters/fence state intact across the drain.
+            const drainDegradationHeld = function* (): Generator<ParsedStreamEvent> {
+                if (degradationTripped) return;
+                const held = degradation.drainSafeHeld();
+                if (held.length === 0) return;
+                const fed = bleed.feed(held);
+                if (fed.bled) turnBled = true;
+                const clean = tagFilter.push(fed.emit);
+                if (clean.length > 0) {
+                    yield { kind: "text", delta: clean, raw: buildChunk([{ text: clean }]) } as ParsedStreamEvent;
+                }
+            };
+            // Finalize an unterminated trailing thinking line when leaving a
+            // thought run (and on flush) so a 3rd standalone closing tag at
+            // EOF without a newline cannot bypass the thinking rule.
+            const checkThinkingFlush = (): boolean => {
+                if (degradationTripped) return true;
+                if (!sawThinkingSinceFlush) return false;
+                sawThinkingSinceFlush = false;
+                const hit = degradation.flushThinking();
+                if (hit.tripped) {
+                    noteDegradation(hit);
+                    return true;
+                }
+                return false;
+            };
             const flushDegradation = function* (): Generator<ParsedStreamEvent> {
                 if (degradationTripped) return;
+                if (checkThinkingFlush()) return;
                 const tail = degradation.flush();
                 if (tail.length === 0) return;
                 const fed = bleed.feed(tail);
@@ -931,6 +963,17 @@ export function createGoogleAdapter(
                     // functionCall parts alike — belongs to a turn that never
                     // happened. Drop every later part in this chunk.
                     if (turnBled) continue;
+                    // Leaving a thought run to ANY non-thought part finalizes
+                    // the trailing thinking line (a 3rd standalone closing tag
+                    // without a newline must not escape via part boundaries).
+                    const thoughtPart = part.thought === true;
+                    if (inThinkingRun && !thoughtPart) {
+                        inThinkingRun = false;
+                        if (checkThinkingFlush()) {
+                            truncatePartsAfter(i);
+                            break;
+                        }
+                    }
                     const fc = part.functionCall as { name?: unknown; args?: unknown; id?: unknown } | undefined;
                     if (fc) {
                         const idx = callIndex++;
@@ -946,12 +989,17 @@ export function createGoogleAdapter(
                     }
                     if (typeof part.text !== "string" || part.text.length === 0) continue;
                     if (part.thought === true) {
+                        // Cross-channel ordering: release any held safe
+                        // unsigned bytes before the thought deltas.
+                        yield* drainDegradationHeld();
+                        inThinkingRun = true;
                         // Read-only observation (KDD #10 / #1960): thought bytes
                         // are never mutated, only inspected for degradation.
                         if (noteDegradation(degradation.observeThinking(part.text))) {
                             truncatePartsAfter(i);
                             break;
                         }
+                        sawThinkingSinceFlush = true;
                         sawReasoning = true;
                         // #1960: thought parts replay VERBATIM — never filtered
                         // (thoughtSignature is verified byte-for-byte; see the
@@ -971,6 +1019,9 @@ export function createGoogleAdapter(
                     const signed = typeof part.thoughtSignature === "string" && part.thoughtSignature.length > 0;
                     let clean: string;
                     if (signed) {
+                        // Release held safe unsigned bytes before the signed
+                        // part so the client wire stays in order.
+                        yield* drainDegradationHeld();
                         // Read-only observation: signed bytes stay untouched
                         // (KDD #10 / #1960). On a trip the triggering part and
                         // every later part are excluded from the chunk.
@@ -1026,7 +1077,16 @@ export function createGoogleAdapter(
                 if (callIndexes.length > 0) {
                     rawCallChunks.push({ json: storedParsed === parsed ? json : JSON.stringify(storedParsed), parsed: storedParsed, callIndexes });
                 } else if ((!hasCallPart || degradationTripped) && nonCallPartsOf(storedParsed).length > 0) {
-                    if (partEvents.length === 0 && standaloneSigParts(parsed).length > 0) yield* flushFilter();
+                    if (partEvents.length === 0 && standaloneSigParts(parsed).length > 0) {
+                        if (!degradationTripped) {
+                            yield* flushDegradation();
+                            if (!degradationTripped) {
+                                yield* flushBleed();
+                                yield* flushFilter();
+                            }
+                        }
+                        if (degradationTripped) break;
+                    }
                     const raw = storedParsed === parsed ? rawBuf : sseFrame(storedParsed);
                     // A frame carrying prose is visible for the loop's retry
                     // gate even when its first part is a signed thought.
@@ -1053,32 +1113,34 @@ export function createGoogleAdapter(
 
                 if (finishReason && !sawDone && !degradationTripped) {
                     yield* flushDegradation();
-                    yield* flushBleed();
-                    yield* flushFilter();
-                    yield* settleToolCalls();
-                    if (lastUsage && !usageEmitted) {
-                        usageEmitted = true;
-                        yield usageEvent();
-                    }
-                    sawDone = true;
-                    maybeWarnDegenerate(finishReason);
-                    maybeSummarizeStrips();
-                    const truncated = finishReason === "MAX_TOKENS";
-                    if (sawRealToolCall) {
-                        // A finish chunk that also carried the functionCall was
-                        // already replayed by settleToolCalls; re-sending it
-                        // verbatim would duplicate the call on the wire.
-                        // #1881: settle already delivered this chunk's parts in
-                        // every classification ("keep" replays the stored/cleaned
-                        // json, a filtered rewrite keeps the non-call parts, and
-                        // a dropped proxy-only chunk delivers its withheld prose),
-                        // so the stub carries NO parts — resending them duplicates
-                        // the prose on the wire.
-                        const finishChunk = parts.length > 0 ? sseFrame(cloneChunk(parsed, { parts: [] })) : rawBuf;
-                        yield { kind: "meta", chunk: finishChunk } as ParsedStreamEvent;
-                        yield { kind: "done", finishReason, suppressCompletion: true, ...(truncated ? { truncated: true } : {}) } as ParsedStreamEvent;
-                    } else {
-                        yield { kind: "done", finishReason, ...(truncated ? { truncated: true } : {}) } as ParsedStreamEvent;
+                    if (!degradationTripped) {
+                        yield* flushBleed();
+                        yield* flushFilter();
+                        yield* settleToolCalls();
+                        if (lastUsage && !usageEmitted) {
+                            usageEmitted = true;
+                            yield usageEvent();
+                        }
+                        sawDone = true;
+                        maybeWarnDegenerate(finishReason);
+                        maybeSummarizeStrips();
+                        const truncated = finishReason === "MAX_TOKENS";
+                        if (sawRealToolCall) {
+                            // A finish chunk that also carried the functionCall was
+                            // already replayed by settleToolCalls; re-sending it
+                            // verbatim would duplicate the call on the wire.
+                            // #1881: settle already delivered this chunk's parts in
+                            // every classification ("keep" replays the stored/cleaned
+                            // json, a filtered rewrite keeps the non-call parts, and
+                            // a dropped proxy-only chunk delivers its withheld prose),
+                            // so the stub carries NO parts — resending them duplicates
+                            // the prose on the wire.
+                            const finishChunk = parts.length > 0 ? sseFrame(cloneChunk(parsed, { parts: [] })) : rawBuf;
+                            yield { kind: "meta", chunk: finishChunk } as ParsedStreamEvent;
+                            yield { kind: "done", finishReason, suppressCompletion: true, ...(truncated ? { truncated: true } : {}) } as ParsedStreamEvent;
+                        } else {
+                            yield { kind: "done", finishReason, ...(truncated ? { truncated: true } : {}) } as ParsedStreamEvent;
+                        }
                     }
                 }
                 // #7416: the turn bled — or the Google degradation guard
@@ -1131,9 +1193,11 @@ export function createGoogleAdapter(
             }
             // A stream that died mid-flight still has to hand the client the
             // usage it reported, and a held-back filter tail must not be lost.
-            yield* flushDegradation();
-            yield* flushBleed();
-            yield* flushFilter();
+            if (!degradationTripped && !turnBled) {
+                yield* flushDegradation();
+                yield* flushBleed();
+                yield* flushFilter();
+            }
             if (!sawDone && lastUsage && !usageEmitted) {
                 usageEmitted = true;
                 yield usageEvent();

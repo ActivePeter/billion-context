@@ -120,6 +120,11 @@ const CORPUS: Array<{ name: string; text: string }> = [
     { name: "Fix 1A degen pair LF", text: "\x3cacp tokens=\"2\" type=\"text\"\x3em00123\x3c/div\x3e\nHello." },
     { name: "Fix 1A bare open degen CRLF", text: "\x3cacp\x3em00123\x3c/div\x3e\r\nHello." },
     { name: "Fix 1A wrapped prose body", text: "\x3cacp tokens=\"2\" type=\"text\"\x3e\nbody prose\n\x3c/acp\x3e\nnext." },
+    // Fix 1A v4: B-C3 line-start tracking across drops and A-M1 split
+    // empty-body pair (chunk-boundary determinism + batch parity).
+    { name: "Fix 1A v4 B-C3 self-close then pair", text: "A\n\x3cacp tokens=\"2\" type=\"text\"/\x3e\x3cacp tokens=\"2\" type=\"text\"\x3em00001\x3c/acp\x3e\nHello" },
+    { name: "Fix 1A v4 B-C3 orphan close then pair", text: "A\n\x3c/acp\x3e\x3cacp tokens=\"2\" type=\"text\"\x3em00001\x3c/acp\x3e\nHello" },
+    { name: "Fix 1A v4 A-M1 empty body pair then pair", text: "\x3cacp tokens=\"2\" type=\"text\"\x3e\x3c/acp\x3e\x3cacp tokens=\"2\" type=\"text\"\x3em00001\x3c/acp\x3e\nhello" },
 ];
 
 test("tag-echo filter: chunk-boundary determinism (same input, any chunking, byte-identical output)", () => {

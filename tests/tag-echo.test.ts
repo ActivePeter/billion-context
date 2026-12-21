@@ -1278,3 +1278,46 @@ test("Fix 1A: line-start DEGEN_PAIR eats one trailing \\r?\\n, including bare-op
     assert.equal(g.pending(), false);
     assert.equal(g.flush(), "");
 });
+
+test("Fix 1A v4: B-C3 line-start tracking across drops + A-M1 split empty-body pair (batch === streaming, 1-byte + random splits)", () => {
+    const attrs = `\x3cacp tokens="2" type="text"`;
+    const selfClose = `${attrs}/\x3e`;
+    const pair = `${attrs}\x3em00001${CLOSE}`;
+    const emptyOpen = `${attrs}\x3e${CLOSE}`;
+    const cases: Array<{ label: string; input: string; expected: string }> = [
+        // B-C3: a dropped SELF_CLOSE / LONE_CLOSE clears line start for the
+        // following pair even though `out` in this same buffer ends with \n.
+        { label: "B-C3 SELF_CLOSE then PAIRED", input: `A\n${selfClose}${pair}\nHello`, expected: "A\n\nHello" },
+        { label: "B-C3 orphan close then PAIRED", input: `A\n${CLOSE}${pair}\nHello`, expected: "A\n\nHello" },
+        // A-M1: split empty-body pair preserves line start for the next pair.
+        { label: "A-M1 split empty-body then PAIRED", input: `${emptyOpen}${pair}\nhello`, expected: "hello" },
+    ];
+    for (const c of cases) {
+        assertStreamBatchParity(c.input, c.expected, c.label);
+        // Deterministic random splits (sizes 1..5).
+        for (let seed = 1; seed <= 25; seed++) {
+            let state = seed >>> 0;
+            const rand = () => {
+                state = (state * 1664525 + 1013904223) >>> 0;
+                return state / 4294967296;
+            };
+            const f = createTagEchoFilter();
+            let out = "";
+            let pos = 0;
+            while (pos < c.input.length) {
+                const n = 1 + Math.floor(rand() * 5);
+                out += f.push(c.input.slice(pos, pos + n));
+                pos += n;
+            }
+            out += f.flush();
+            assert.equal(out, c.expected, `${c.label} random split seed=${seed}`);
+        }
+    }
+    // Explicitly split the empty-body open from its close (A-M1 swallow path).
+    const split = createTagEchoFilter();
+    let streamed = "";
+    streamed += split.push(`${attrs}\x3e`);
+    streamed += split.push(`${CLOSE}${pair}\nhello`);
+    streamed += split.flush();
+    assert.equal(streamed, "hello", "cross-chunk empty-body swallow preserves line start");
+});

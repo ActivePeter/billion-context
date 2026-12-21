@@ -1,4 +1,4 @@
-// Google SSE semantic degradation breaker.
+// Google SSE semantic degradation breaker (v4 unified, bounded).
 //
 // Gemini occasionally misses its native turn stop and falls into a degenerate
 // loop: leading newline snowball -> EOS failure -> repeated forged closing
@@ -11,32 +11,41 @@
 // Repair rules (outside CommonMark code fences ``` / ~~~):
 //  - consecutive-newlines: >= 15 consecutive \r?\n line breaks
 //  - forged-system-message: >= 2 occurrences of the SYSTEM_MESSAGE closing tag
-//  - forged-acp-close: >= 2 occurrences of the acp closing tag
+//  - forged-acp-close: outside fences/backticks, a closing acp tag is
+//    classified by a zero-hold passive open-tag observer: a paired echo
+//    (open tag seen, not stale/fenced) is allowed 1..5 times so the downstream
+//    tag-echo filter strips it, and trips at >= 6 (paired spam safety net);
+//    an orphan closing tag (no pending open) trips at >= 2.
 // Tag occurrences inside inline backticks are ignored; the inline tracker
-// handles multi-backtick spans and resets on a single newline or after 200
-// inline chars so an unclosed backtick cannot blind the detector.
+// handles multi-backtick spans and resets on a single newline, bare \r, or
+// after 200 inline chars so an unclosed backtick cannot blind the detector.
+// Unsigned and signed visible parts share ONE visible state machine; signed
+// observation is strictly read-only (KDD #10 / #1960 never mutates or holds
+// signed bytes).
 //
 // Source XML literals use hex escapes (AGENTS.md KDD #2).
 
-export type GoogleDegradationReason =
+type GoogleDegradationReason =
     | "consecutive-newlines"
     | "forged-system-message"
     | "forged-acp-close";
 
-export interface GoogleDegradationHit {
+interface GoogleDegradationHit {
     tripped: boolean;
     reason?: GoogleDegradationReason;
     detail?: string;
 }
 
-export interface GoogleDegradationFeedResult extends GoogleDegradationHit {
+interface GoogleDegradationFeedResult extends GoogleDegradationHit {
     emit: string;
 }
 
-export interface GoogleDegradationBreaker {
+interface GoogleDegradationBreaker {
     feed(chunk: string): GoogleDegradationFeedResult;
     observeSignedVisible(chunk: string): GoogleDegradationHit;
     observeThinking(chunk: string): GoogleDegradationHit;
+    flushThinking(): GoogleDegradationHit;
+    drainSafeHeld(): string;
     flush(): string;
 }
 
@@ -48,6 +57,12 @@ const NEWLINE_TRIP_CONSECUTIVE = 15;
 const THINKING_NEWLINE_TRIP = 15;
 const THINKING_STANDALONE_TRIP = 3;
 const INLINE_CHAR_LIMIT = 200;
+const MAX_FENCE_HEAD_CHARS = 128;
+const MAX_LINE_SCAN_CHARS = 64;
+const ORPHAN_ACP_TRIP_COUNT = 2;
+const PAIRED_ACP_TRIP_COUNT = 6;
+const OPEN_ACP_MAX_ATTRS = 256;
+const OPEN_ACP_MAX_AGE = 512;
 
 type FenceHead =
     | { kind: "wait" }
@@ -102,268 +117,686 @@ function isClosingFenceLine(line: string, char: string, len: number): boolean {
     return true;
 }
 
-/** Incremental visible-text detector. Emits the safe bytes seen so far and
- *  holds bounded ambiguous suffixes (partial closing-tag prefix, incomplete
- *  fence delimiter line, active <15 newline run, trailing \r, backtick run). */
-function createVisibleScanner(): {
+type Src = "u" | "s";
+type FenceHeadPhase = "idle" | "spaces" | "delim" | "info" | "overflow";
+interface FenceHeadItem {
+    ch: string;
+    src: Src;
+    emitted: boolean;
+}
+type AcpOpenState = "idle" | "lt" | "name" | "afterName" | "attrs";
+
+/** Shared visible-text state machine used by BOTH unsigned feed() (which
+ *  emits safe bytes and holds bounded ambiguous suffixes) and
+ *  observeSignedVisible() (strictly read-only state advance, zero hold, zero
+ *  emission of signed bytes). One shared fence/inline/backtick/counter state
+ *  prevents cross-part reordering and cross-part fence mis-detection. */
+function createVisibleMachine(): {
     feed(chunk: string): GoogleDegradationFeedResult;
+    observeSignedVisible(chunk: string): GoogleDegradationHit;
+    drainSafeHeld(): string;
     flush(): string;
 } {
-    let pending = "";
-    let nlRun = "";
-    let nlCount = 0;
-    let inlineTickCount = 0;
-    let inlineChars = 0;
-    let atLineStart = true;
+    // Output plumbing: bytes released while a signed call is active cannot be
+    // returned by it, so they wait in lateEmit for the next unsigned entry.
+    let outBuf = "";
+    let lateEmit = "";
+    let callSink: "out" | "late" = "out";
+    const emit = (s: string): void => {
+        if (s.length === 0) return;
+        if (callSink === "out") outBuf += s;
+        else lateEmit += s;
+    };
+
+    // Shared visible / signed state.
     let inFence = false;
-    let fenceJustOpened = false;
     let fenceChar = "";
     let fenceLen = 0;
-    let fenceLine = "";
+    let fenceLineBuf = "";
+    let fenceLineOverflow = false;
+    let atLineStart = true;
+    let inlineTickCount = 0;
+    let inlineChars = 0;
+    let tickRunCount = 0;
+    let nlCount = 0;
+    let nlHeld = "";
+    let crHeld: "" | { src: Src; emit: boolean } = "";
     let sysCount = 0;
-    let acpCount = 0;
+    let orphanAcpCount = 0;
+    let pairedAcpCount = 0;
+    let openAcpPending = false;
+    let openAcpAge = 0;
+    let dfaState: AcpOpenState = "idle";
+    let dfaNameIdx = 0;
+    let dfaAttrLen = 0;
+    let tagBuf = "";
+    let tagPending = "";
     let tripped = false;
     let reason: GoogleDegradationReason | undefined;
     let detail: string | undefined;
 
-    const pump = (final: boolean): GoogleDegradationFeedResult => {
-        let out = "";
-        const s = pending;
-        let i = 0;
-        while (i < s.length) {
-            if (tripped) break;
-            if (inFence) {
-                const ch = s[i]!;
-                if (fenceJustOpened) {
-                    out += ch;
-                    i++;
-                    if (ch === "\n") {
-                        fenceJustOpened = false;
-                        fenceLine = "";
-                    }
-                    continue;
-                }
-                if (ch === "\n") {
-                    const lineNoNl = fenceLine.endsWith("\r") ? fenceLine.slice(0, -1) : fenceLine;
-                    const closing = isClosingFenceLine(lineNoNl, fenceChar, fenceLen);
-                    out += ch;
-                    i++;
-                    fenceLine = "";
-                    if (closing) {
-                        inFence = false;
-                        fenceChar = "";
-                        fenceLen = 0;
-                        atLineStart = true;
-                        nlRun = "";
-                        nlCount = 0;
-                        inlineTickCount = 0;
-                        inlineChars = 0;
-                    }
-                    continue;
-                }
-                fenceLine += ch;
-                out += ch;
-                i++;
-                continue;
+    // Bounded fence-head buffer (max MAX_FENCE_HEAD_CHARS chars before
+    // overflow releases immediately).
+    let fhPhase: FenceHeadPhase = "idle";
+    let fhChar = "";
+    let fhRun = 0;
+    let fhCharCount = 0;
+    let fhItems: FenceHeadItem[] = [];
+    let fhOverflowNotFence = false;
+
+    let replaying = false;
+
+    const hitOf = (): GoogleDegradationHit => ({
+        tripped,
+        ...(reason ? { reason } : {}),
+        ...(detail ? { detail } : {}),
+    });
+
+    const clearHeldOnTrip = (): void => {
+        nlHeld = "";
+        nlCount = 0;
+        tagBuf = "";
+        tagPending = "";
+        crHeld = "";
+        fhItems = [];
+        fhReset();
+    };
+
+    const fhReset = (): void => {
+        fhPhase = "idle";
+        fhChar = "";
+        fhRun = 0;
+        fhCharCount = 0;
+        fhItems = [];
+        fhOverflowNotFence = false;
+    };
+
+    const fhEmitUnemitted = (): void => {
+        for (const it of fhItems) {
+            if (!it.emitted) {
+                if (it.src === "u") emit(it.ch);
+                it.emitted = true;
             }
-            if (atLineStart) {
-                const head = classifyFenceHead(s, i, final);
-                if (head.kind === "wait") break;
-                if (head.kind === "fence") {
-                    if (nlRun.length > 0) {
-                        out += nlRun;
-                        nlRun = "";
-                        nlCount = 0;
-                    }
-                    inFence = true;
-                    fenceJustOpened = true;
-                    fenceChar = head.char;
-                    fenceLen = head.len;
-                    fenceLine = "";
-                    atLineStart = false;
-                    inlineTickCount = 0;
-                    inlineChars = 0;
-                    continue;
+        }
+    };
+
+    const flushTagPrefix = (): void => {
+        if (tagPending.length > 0) emit(tagPending);
+        tagPending = "";
+        tagBuf = "";
+    };
+
+    const flushHeldNewlines = (): void => {
+        if (nlHeld.length > 0) {
+            emit(nlHeld);
+            nlHeld = "";
+        }
+        nlCount = 0;
+    };
+
+    const makeItem = (ch: string, src: Src, canEmit: boolean): FenceHeadItem => ({
+        ch,
+        src,
+        emitted: !(src === "u" && canEmit),
+    });
+
+    const replayFenceItem = (it: FenceHeadItem): void => {
+        replaying = true;
+        try {
+            stepChar(it.ch, it.src, it.src === "u" && !it.emitted);
+        } finally {
+            replaying = false;
+        }
+    };
+
+    /** Zero-hold passive open-tag DFA matching the acp open tag shape
+     *  (\x3cacp + optional whitespace attribute run up to 256 chars + \x3e).
+     *  Never alters or holds emitted bytes. */
+    const noteVisible = (ch: string): void => {
+        const lower = ch.toLowerCase();
+        switch (dfaState) {
+            case "idle":
+                if (ch === "<") dfaState = "lt";
+                return;
+            case "lt":
+                if (lower === "a") {
+                    dfaState = "name";
+                    dfaNameIdx = 1;
+                    return;
                 }
+                if (ch === "<") return;
+                dfaState = "idle";
+                return;
+            case "name": {
+                const want = dfaNameIdx === 1 ? "c" : "p";
+                if (lower === want) {
+                    if (dfaNameIdx === 2) dfaState = "afterName";
+                    else dfaNameIdx = 2;
+                    return;
+                }
+                if (ch === "<") {
+                    dfaState = "lt";
+                    return;
+                }
+                dfaState = "idle";
+                return;
             }
-            const ch = s[i]!;
-            if (ch === "\n") {
-                nlRun += "\n";
-                nlCount++;
+            case "afterName":
+                if (ch === ">") {
+                    openAcpPending = true;
+                    openAcpAge = 0;
+                    dfaState = "idle";
+                    return;
+                }
+                if (ch === " " || ch === "\t" || ch === "\f" || ch === "\v") {
+                    dfaState = "attrs";
+                    dfaAttrLen = 0;
+                    return;
+                }
+                if (ch === "<") {
+                    dfaState = "lt";
+                    return;
+                }
+                dfaState = "idle";
+                return;
+            case "attrs":
+                if (ch === ">") {
+                    openAcpPending = true;
+                    openAcpAge = 0;
+                    dfaState = "idle";
+                    return;
+                }
+                if (ch === "\r" || ch === "\n") {
+                    dfaState = "idle";
+                    return;
+                }
+                dfaAttrLen++;
+                if (dfaAttrLen > OPEN_ACP_MAX_ATTRS) {
+                    dfaState = ch === "<" ? "lt" : "idle";
+                }
+                return;
+        }
+    };
+
+    const enterFenceFromHead = (): void => {
+        inFence = true;
+        fenceChar = fhChar;
+        fenceLen = fhRun;
+        fenceLineBuf = "";
+        fenceLineOverflow = false;
+        atLineStart = true;
+        inlineTickCount = 0;
+        inlineChars = 0;
+        tickRunCount = 0;
+        dfaState = "idle";
+        openAcpPending = false;
+        openAcpAge = 0;
+        fhReset();
+    };
+
+    const fhOpenFenceAtNewline = (src: Src, canEmit: boolean): void => {
+        if (nlHeld.length > 0) {
+            emit(nlHeld);
+            nlHeld = "";
+        }
+        nlCount = 0;
+        fhEmitUnemitted();
+        if (src === "u" && canEmit) emit("\n");
+        enterFenceFromHead();
+    };
+
+    const fhStartOverflow = (ch: string, src: Src, canEmit: boolean): void => {
+        // Zero streaming starvation: release held bytes immediately and keep
+        // tracking the line read-only until the newline.
+        if (nlHeld.length > 0) {
+            emit(nlHeld);
+            nlHeld = "";
+        }
+        nlCount = 0;
+        fhEmitUnemitted();
+        if (src === "u" && canEmit) emit(ch);
+        fhItems = [];
+        fhPhase = "overflow";
+        fhOverflowNotFence = fhChar === "`" && ch === "`";
+    };
+
+    const resolveTickRun = (): void => {
+        if (tickRunCount === 0) return;
+        const n = tickRunCount;
+        tickRunCount = 0;
+        if (inlineTickCount === 0) {
+            inlineTickCount = n;
+            inlineChars = 0;
+            dfaState = "idle";
+        } else if (n === inlineTickCount) {
+            inlineTickCount = 0;
+            inlineChars = 0;
+        } else {
+            inlineChars += n;
+            if (inlineChars > INLINE_CHAR_LIMIT) {
                 inlineTickCount = 0;
                 inlineChars = 0;
-                atLineStart = true;
-                i++;
-                if (nlCount >= NEWLINE_TRIP_CONSECUTIVE) {
-                    tripped = true;
-                    reason = "consecutive-newlines";
-                    detail = `${nlCount} consecutive newlines outside code fences`;
-                    nlRun = "";
-                    nlCount = 0;
-                    break;
-                }
-                continue;
             }
-            if (ch === "\r") {
-                if (i + 1 >= s.length) {
-                    if (!final) break;
-                    if (nlRun.length > 0) {
-                        out += nlRun;
-                        nlRun = "";
-                        nlCount = 0;
-                    }
+        }
+    };
+
+    const completeClosingTag = (kind: "sys" | "acp"): void => {
+        const pendingBytes = tagPending;
+        tagBuf = "";
+        tagPending = "";
+        if (kind === "sys") {
+            sysCount++;
+            if (sysCount >= 2) {
+                tripped = true;
+                reason = "forged-system-message";
+                detail = `2nd ${SYS_CLOSE} outside code fences/backticks`;
+                clearHeldOnTrip();
+                return;
+            }
+            emit(pendingBytes);
+            return;
+        }
+        if (openAcpPending) {
+            openAcpPending = false;
+            openAcpAge = 0;
+            pairedAcpCount++;
+            if (pairedAcpCount >= PAIRED_ACP_TRIP_COUNT) {
+                tripped = true;
+                reason = "forged-acp-close";
+                detail = `${pairedAcpCount}th paired ${ACP_CLOSE} outside code fences/backticks`;
+                clearHeldOnTrip();
+                return;
+            }
+            emit(pendingBytes);
+            return;
+        }
+        orphanAcpCount++;
+        if (orphanAcpCount >= ORPHAN_ACP_TRIP_COUNT) {
+            tripped = true;
+            reason = "forged-acp-close";
+            detail = `${orphanAcpCount}th orphan ${ACP_CLOSE} outside code fences/backticks`;
+            clearHeldOnTrip();
+            return;
+        }
+        emit(pendingBytes);
+    };
+
+    const handleNewline = (
+        src: Src,
+        canEmit: boolean,
+        cr: { src: Src; emit: boolean } | null,
+    ): void => {
+        inlineTickCount = 0;
+        inlineChars = 0;
+        tickRunCount = 0;
+        dfaState = "idle";
+        nlCount++;
+        if (cr && cr.src === "u" && cr.emit && src === "u" && canEmit) {
+            nlHeld += "\r\n";
+        } else {
+            if (cr && cr.src === "u" && cr.emit) nlHeld += "\r";
+            if (src === "u" && canEmit) nlHeld += "\n";
+        }
+        atLineStart = true;
+        if (nlCount >= NEWLINE_TRIP_CONSECUTIVE) {
+            tripped = true;
+            reason = "consecutive-newlines";
+            detail = `${nlCount} consecutive newlines outside code fences`;
+            clearHeldOnTrip();
+        }
+    };
+
+    const stepFenceHead = (ch: string, src: Src, canEmit: boolean): void => {
+        if (fhPhase === "overflow") {
+            if (ch === "\n") {
+                if (fhChar === "`" && fhOverflowNotFence) {
+                    fhReset();
+                    handleNewline(src, canEmit, null);
+                    return;
+                }
+                if (src === "u" && canEmit) emit("\n");
+                nlHeld = "";
+                nlCount = 0;
+                enterFenceFromHead();
+                return;
+            }
+            if (fhChar === "`" && ch === "`") fhOverflowNotFence = true;
+            if (src === "u" && canEmit) emit(ch);
+            return;
+        }
+        if (fhPhase === "spaces") {
+            if (ch === " ") {
+                fhCharCount++;
+                if (fhCharCount > 3) {
+                    const items = fhItems;
+                    fhReset();
                     atLineStart = false;
-                    inlineTickCount = 0;
-                    inlineChars = 0;
-                    out += "\r";
-                    i++;
-                    continue;
+                    for (const it of items) replayFenceItem(it);
+                    const cur = makeItem(ch, src, canEmit);
+                    replayFenceItem(cur);
+                    return;
                 }
-                if (s[i + 1] === "\n") {
-                    nlRun += "\r\n";
-                    nlCount++;
-                    inlineTickCount = 0;
-                    inlineChars = 0;
-                    atLineStart = true;
-                    i += 2;
-                    if (nlCount >= NEWLINE_TRIP_CONSECUTIVE) {
-                        tripped = true;
-                        reason = "consecutive-newlines";
-                        detail = `${nlCount} consecutive newlines outside code fences`;
-                        nlRun = "";
-                        nlCount = 0;
-                        break;
-                    }
-                    continue;
-                }
+                fhItems.push(makeItem(ch, src, canEmit));
+                return;
             }
-            if (nlRun.length > 0) {
-                out += nlRun;
-                nlRun = "";
-                nlCount = 0;
+            if ((ch === "`" || ch === "~") && fhCharCount <= 3) {
+                fhChar = ch;
+                fhRun = 1;
+                fhCharCount++;
+                fhItems.push(makeItem(ch, src, canEmit));
+                fhPhase = "delim";
+                return;
             }
+            const items = fhItems;
+            fhReset();
             atLineStart = false;
-            const c = s[i]!;
-            if (inlineTickCount > 0) {
-                if (c === "`") {
-                    let k = i;
-                    while (k < s.length && s[k] === "`") k++;
-                    if (k >= s.length && !final) break;
-                    const n = k - i;
-                    out += s.slice(i, k);
-                    if (n === inlineTickCount) {
-                        inlineTickCount = 0;
-                        inlineChars = 0;
-                    } else {
-                        inlineChars += n;
-                        if (inlineChars > INLINE_CHAR_LIMIT) {
-                            inlineTickCount = 0;
-                            inlineChars = 0;
-                        }
-                    }
-                    i = k;
-                    continue;
+            for (const it of items) replayFenceItem(it);
+            stepChar(ch, src, canEmit);
+            return;
+        }
+        if (fhPhase === "delim") {
+            if (ch === fhChar) {
+                fhRun++;
+                fhCharCount++;
+                if (fhCharCount > MAX_FENCE_HEAD_CHARS) {
+                    fhStartOverflow(ch, src, canEmit);
+                    return;
                 }
-                if (inlineChars + 1 > INLINE_CHAR_LIMIT) {
+                fhItems.push(makeItem(ch, src, canEmit));
+                return;
+            }
+            if (fhRun < 3) {
+                const items = fhItems;
+                fhReset();
+                atLineStart = false;
+                for (const it of items) replayFenceItem(it);
+                stepChar(ch, src, canEmit);
+                return;
+            }
+            if (ch === "\n") {
+                fhOpenFenceAtNewline(src, canEmit);
+                return;
+            }
+            fhPhase = "info";
+            fhCharCount++;
+            if (fhCharCount > MAX_FENCE_HEAD_CHARS) {
+                fhStartOverflow(ch, src, canEmit);
+                return;
+            }
+            fhItems.push(makeItem(ch, src, canEmit));
+            return;
+        }
+        // fhPhase === "info"
+        if (ch === "\n") {
+            fhOpenFenceAtNewline(src, canEmit);
+            return;
+        }
+        if (fhChar === "`" && ch === "`") {
+            const items = fhItems;
+            fhReset();
+            atLineStart = false;
+            for (const it of items) replayFenceItem(it);
+            stepChar(ch, src, canEmit);
+            return;
+        }
+        fhCharCount++;
+        if (fhCharCount > MAX_FENCE_HEAD_CHARS) {
+            fhStartOverflow(ch, src, canEmit);
+            return;
+        }
+        fhItems.push(makeItem(ch, src, canEmit));
+    };
+
+    const stepChar = (ch: string, src: Src, canEmit: boolean): void => {
+        if (tripped) return;
+
+        // 1. Inside code fence: stream raw; only track the closing fence line
+        //    (bounded at MAX_LINE_SCAN_CHARS).
+        if (inFence) {
+            if (ch === "\n") {
+                const lineNoNl = fenceLineBuf.endsWith("\r") ? fenceLineBuf.slice(0, -1) : fenceLineBuf;
+                const closing = !fenceLineOverflow && isClosingFenceLine(lineNoNl, fenceChar, fenceLen);
+                if (src === "u" && canEmit) emit("\n");
+                fenceLineBuf = "";
+                fenceLineOverflow = false;
+                if (closing) {
+                    inFence = false;
+                    fenceChar = "";
+                    fenceLen = 0;
+                    atLineStart = true;
+                    nlHeld = "";
+                    nlCount = 0;
                     inlineTickCount = 0;
                     inlineChars = 0;
-                    continue;
+                    tickRunCount = 0;
+                    dfaState = "idle";
                 }
-                inlineChars += 1;
-                out += c;
-                i++;
-                continue;
+                return;
             }
-            if (c === "`") {
-                let k = i;
-                while (k < s.length && s[k] === "`") k++;
-                if (k >= s.length && !final) break;
-                const n = k - i;
-                out += s.slice(i, k);
-                inlineTickCount = n;
+            if (src === "u" && canEmit) emit(ch);
+            if (fenceLineBuf.length < MAX_LINE_SCAN_CHARS) fenceLineBuf += ch;
+            else fenceLineOverflow = true;
+            return;
+        }
+
+        // 2. Age tracking for a pending open acp tag (reset past 512 chars).
+        if (!replaying && openAcpPending) {
+            openAcpAge++;
+            if (openAcpAge > OPEN_ACP_MAX_AGE) {
+                openAcpPending = false;
+                openAcpAge = 0;
+                dfaState = "idle";
+            }
+        }
+
+        // 3. Line-start fence-head classification (bounded hold).
+        if (fhPhase !== "idle") {
+            stepFenceHead(ch, src, canEmit);
+            return;
+        }
+        if (atLineStart && !replaying) {
+            if (ch === " ") {
+                fhPhase = "spaces";
+                fhChar = "";
+                fhRun = 0;
+                fhCharCount = 1;
+                fhItems = [makeItem(ch, src, canEmit)];
+                fhOverflowNotFence = false;
+                return;
+            }
+            if (ch === "`" || ch === "~") {
+                fhPhase = "delim";
+                fhChar = ch;
+                fhRun = 1;
+                fhCharCount = 1;
+                fhItems = [makeItem(ch, src, canEmit)];
+                fhOverflowNotFence = false;
+                return;
+            }
+        }
+
+        // 4. Pending trailing CR resolution + newline handling.
+        if (crHeld !== "") {
+            if (ch === "\n") {
+                const cr = crHeld;
+                crHeld = "";
+                flushTagPrefix();
+                handleNewline(src, canEmit, cr);
+                return;
+            }
+            const cr = crHeld;
+            crHeld = "";
+            flushHeldNewlines();
+            if (cr.src === "u" && cr.emit) emit("\r");
+            atLineStart = false;
+            inlineTickCount = 0;
+            inlineChars = 0;
+            tickRunCount = 0;
+            dfaState = "idle";
+        }
+        if (ch === "\r") {
+            flushTagPrefix();
+            crHeld = { src, emit: src === "u" && canEmit };
+            return;
+        }
+        if (ch === "\n") {
+            flushTagPrefix();
+            handleNewline(src, canEmit, null);
+            return;
+        }
+
+        // 5. Non-newline visible char: release any held newline run ahead.
+        flushHeldNewlines();
+        atLineStart = false;
+
+        // 6. Backtick runs (open/close inline code spans; 3+ backticks are
+        //    still a run — fence detection only applies at line start).
+        if (ch === "`") {
+            flushTagPrefix();
+            dfaState = "idle";
+            tickRunCount++;
+            if (src === "u" && canEmit) emit(ch);
+            return;
+        }
+        resolveTickRun();
+        if (inlineTickCount > 0) {
+            if (inlineChars + 1 > INLINE_CHAR_LIMIT) {
+                inlineTickCount = 0;
                 inlineChars = 0;
-                i = k;
-                continue;
+                // fall through: reprocess ch outside the inline span
+            } else {
+                inlineChars += 1;
+                if (src === "u" && canEmit) emit(ch);
+                return;
             }
-            if (c === "<") {
-                const rest = s.slice(i);
-                if (rest.length >= SYS_CLOSE_LC.length && rest.slice(0, SYS_CLOSE_LC.length).toLowerCase() === SYS_CLOSE_LC) {
-                    sysCount++;
-                    if (sysCount >= 2) {
-                        tripped = true;
-                        reason = "forged-system-message";
-                        detail = `2nd ${SYS_CLOSE} outside code fences/backticks`;
-                        break;
-                    }
-                    out += rest.slice(0, SYS_CLOSE_LC.length);
-                    i += SYS_CLOSE_LC.length;
-                    continue;
-                }
-                if (rest.length >= ACP_CLOSE_LC.length && rest.slice(0, ACP_CLOSE_LC.length).toLowerCase() === ACP_CLOSE_LC) {
-                    acpCount++;
-                    if (acpCount >= 2) {
-                        tripped = true;
-                        reason = "forged-acp-close";
-                        detail = `2nd ${ACP_CLOSE} outside code fences/backticks`;
-                        break;
-                    }
-                    out += rest.slice(0, ACP_CLOSE_LC.length);
-                    i += ACP_CLOSE_LC.length;
-                    continue;
-                }
-                if (!final) {
-                    const low = rest.toLowerCase();
-                    const couldComplete =
-                        (low.length < SYS_CLOSE_LC.length && SYS_CLOSE_LC.startsWith(low)) ||
-                        (low.length < ACP_CLOSE_LC.length && ACP_CLOSE_LC.startsWith(low));
-                    if (couldComplete) break;
-                }
-                out += c;
-                i++;
-                continue;
+        }
+
+        // 7. Outside fences and inline backticks: passive open-tag observer +
+        //    closing-tag matcher.
+        noteVisible(ch);
+        if (tagBuf.length > 0) {
+            const cand = (tagBuf + ch).toLowerCase();
+            if (SYS_CLOSE_LC.startsWith(cand) || ACP_CLOSE_LC.startsWith(cand)) {
+                tagBuf += ch;
+                if (src === "u" && canEmit) tagPending += ch;
+                if (cand === SYS_CLOSE_LC) completeClosingTag("sys");
+                else if (cand === ACP_CLOSE_LC) completeClosingTag("acp");
+                return;
             }
-            out += c;
-            i++;
+            flushTagPrefix();
         }
-        if (tripped) {
-            pending = "";
-            nlRun = "";
-            nlCount = 0;
-            return { emit: out, tripped: true, ...(reason ? { reason } : {}), ...(detail ? { detail } : {}) };
+        if (ch === "<") {
+            tagBuf = "<";
+            if (src === "u" && canEmit) tagPending = "<";
+            return;
         }
-        pending = s.slice(i);
-        if (final) {
-            if (nlRun.length > 0) {
-                out += nlRun;
-                nlRun = "";
-                nlCount = 0;
-            }
-            pending = "";
-        }
-        return { emit: out, tripped: false };
+        if (src === "u" && canEmit) emit(ch);
     };
 
     return {
         feed(chunk: string): GoogleDegradationFeedResult {
-            if (tripped) {
-                return { emit: "", tripped: true, ...(reason ? { reason } : {}), ...(detail ? { detail } : {}) };
+            if (tripped) return { emit: "", ...hitOf() };
+            outBuf = lateEmit;
+            lateEmit = "";
+            callSink = "out";
+            for (const ch of chunk) {
+                stepChar(ch, "u", true);
+                if (tripped) break;
             }
-            pending += chunk;
-            return pump(false);
+            const emitOut = outBuf;
+            outBuf = "";
+            return { emit: emitOut, ...hitOf() };
+        },
+        observeSignedVisible(chunk: string): GoogleDegradationHit {
+            if (tripped) return hitOf();
+            callSink = "late";
+            for (const ch of chunk) {
+                stepChar(ch, "s", false);
+                if (tripped) break;
+            }
+            callSink = "out";
+            return hitOf();
+        },
+        drainSafeHeld(): string {
+            if (tripped) return "";
+            outBuf = lateEmit;
+            lateEmit = "";
+            callSink = "out";
+            // Release currently held safe unsigned bytes WITHOUT resetting
+            // nlCount / inFence / inline state / counters / openAcpPending /
+            // atLineStart (continuity across part boundaries).
+            if (nlHeld.length > 0) {
+                emit(nlHeld);
+                nlHeld = "";
+            }
+            if (crHeld !== "") {
+                const cr = crHeld;
+                crHeld = "";
+                if (cr.src === "u" && cr.emit) emit("\r");
+            }
+            if (tagPending.length > 0) {
+                emit(tagPending);
+                tagPending = "";
+            }
+            if (fhPhase !== "idle" && fhPhase !== "overflow") {
+                for (const it of fhItems) {
+                    if (!it.emitted) {
+                        if (it.src === "u") emit(it.ch);
+                        it.emitted = true;
+                    }
+                }
+            }
+            const emitOut = outBuf;
+            outBuf = "";
+            return emitOut;
         },
         flush(): string {
             if (tripped) return "";
-            const res = pump(true);
-            return res.emit;
+            outBuf = lateEmit;
+            lateEmit = "";
+            callSink = "out";
+            if (crHeld !== "") {
+                const cr = crHeld;
+                crHeld = "";
+                flushHeldNewlines();
+                if (cr.src === "u" && cr.emit) emit("\r");
+                atLineStart = false;
+                inlineTickCount = 0;
+                inlineChars = 0;
+                tickRunCount = 0;
+                dfaState = "idle";
+            }
+            flushTagPrefix();
+            if (nlHeld.length > 0) {
+                emit(nlHeld);
+                nlHeld = "";
+            }
+            nlCount = 0;
+            if (fhPhase !== "idle") {
+                if (fhPhase !== "overflow") fhEmitUnemitted();
+                fhReset();
+            }
+            inlineTickCount = 0;
+            inlineChars = 0;
+            tickRunCount = 0;
+            const emitOut = outBuf;
+            outBuf = "";
+            return emitOut;
         },
     };
 }
 
 /** Conservative thinking-channel detector: >=15 consecutive newlines outside
- *  fences, or >=3 standalone SYSTEM_MESSAGE closing-tag lines. Read-only. */
-function createThinkingScanner(): { feed(chunk: string): GoogleDegradationHit } {
+ *  fences, or >=3 standalone SYSTEM_MESSAGE closing-tag lines. Read-only.
+ *  Line buffer is bounded at MAX_LINE_SCAN_CHARS; flush() finalizes an
+ *  unterminated trailing line (so a 3rd standalone tag without \n trips). */
+function createThinkingScanner(): {
+    feed(chunk: string): GoogleDegradationHit;
+    flush(): GoogleDegradationHit;
+} {
     let pending = "";
     let lineBuf = "";
+    let lineOverflow = false;
     let inFence = false;
     let fenceChar = "";
     let fenceLen = 0;
@@ -373,10 +806,21 @@ function createThinkingScanner(): { feed(chunk: string): GoogleDegradationHit } 
     let reason: GoogleDegradationReason | undefined;
     let detail: string | undefined;
 
+    const hitOf = (): GoogleDegradationHit => ({
+        tripped,
+        ...(reason ? { reason } : {}),
+        ...(detail ? { detail } : {}),
+    });
+
+    const appendLine = (ch: string): void => {
+        if (lineBuf.length < MAX_LINE_SCAN_CHARS) lineBuf += ch;
+        else lineOverflow = true;
+    };
+
     const finishLine = (line: string, fromLineStart: boolean): boolean => {
         if (!fromLineStart) return false;
         if (inFence) {
-            const closing = isClosingFenceLine(line, fenceChar, fenceLen);
+            const closing = !lineOverflow && isClosingFenceLine(line, fenceChar, fenceLen);
             if (closing) {
                 inFence = false;
                 fenceChar = "";
@@ -393,7 +837,7 @@ function createThinkingScanner(): { feed(chunk: string): GoogleDegradationHit } 
             nlCount = 0;
             return true;
         }
-        if (/^[ \t]*\x3c\/SYSTEM_MESSAGE\x3e[ \t]*$/i.test(line)) {
+        if (!lineOverflow && /^[ \t]*\x3c\/SYSTEM_MESSAGE\x3e[ \t]*$/i.test(line)) {
             standaloneCount++;
             if (standaloneCount >= THINKING_STANDALONE_TRIP) {
                 tripped = true;
@@ -417,6 +861,7 @@ function createThinkingScanner(): { feed(chunk: string): GoogleDegradationHit } 
                     const line = lineBuf;
                     lineBuf = "";
                     const fenceLine = finishLine(line, true);
+                    lineOverflow = false;
                     i += 2;
                     if (tripped) break;
                     if (!inFence && !fenceLine) {
@@ -432,7 +877,7 @@ function createThinkingScanner(): { feed(chunk: string): GoogleDegradationHit } 
                     }
                     continue;
                 }
-                lineBuf += ch;
+                appendLine(ch);
                 if (!inFence) nlCount = 0;
                 i++;
                 continue;
@@ -441,6 +886,7 @@ function createThinkingScanner(): { feed(chunk: string): GoogleDegradationHit } 
                 const line = lineBuf;
                 lineBuf = "";
                 const fenceLine = finishLine(line, true);
+                lineOverflow = false;
                 i++;
                 if (tripped) break;
                 if (!inFence && !fenceLine) {
@@ -456,47 +902,54 @@ function createThinkingScanner(): { feed(chunk: string): GoogleDegradationHit } 
                 }
                 continue;
             }
-            lineBuf += ch;
+            appendLine(ch);
             if (!inFence) nlCount = 0;
             i++;
         }
         if (tripped) {
             pending = "";
             lineBuf = "";
-            return { tripped: true, ...(reason ? { reason } : {}), ...(detail ? { detail } : {}) };
+            lineOverflow = false;
+            return hitOf();
         }
         pending = s.slice(i);
         if (final) {
-            if (lineBuf.length > 0) {
+            if (lineBuf.length > 0 || lineOverflow) {
                 finishLine(inFence ? lineBuf : lineBuf.replace(/\r$/, ""), true);
             }
             pending = "";
             lineBuf = "";
-            if (tripped) {
-                return { tripped: true, ...(reason ? { reason } : {}), ...(detail ? { detail } : {}) };
-            }
+            lineOverflow = false;
+            if (tripped) return hitOf();
         }
         return { tripped: false };
     };
 
     return {
         feed(chunk: string): GoogleDegradationHit {
-            if (tripped) {
-                return { tripped: true, ...(reason ? { reason } : {}), ...(detail ? { detail } : {}) };
-            }
+            if (tripped) return hitOf();
             pending += chunk;
             return pump(false);
+        },
+        flush(): GoogleDegradationHit {
+            if (tripped) return hitOf();
+            return pump(true);
         },
     };
 }
 
 export function createGoogleDegradationBreaker(): GoogleDegradationBreaker {
-    const visible = createVisibleScanner();
-    const signed = createVisibleScanner();
+    const visible = createVisibleMachine();
     const thinking = createThinkingScanner();
     let tripped = false;
     let reason: GoogleDegradationReason | undefined;
     let detail: string | undefined;
+
+    const hitOf = (): GoogleDegradationHit => ({
+        tripped,
+        ...(reason ? { reason } : {}),
+        ...(detail ? { detail } : {}),
+    });
 
     const record = (hit: GoogleDegradationHit): GoogleDegradationHit => {
         if (hit.tripped) {
@@ -509,9 +962,7 @@ export function createGoogleDegradationBreaker(): GoogleDegradationBreaker {
 
     return {
         feed(chunk: string): GoogleDegradationFeedResult {
-            if (tripped) {
-                return { emit: "", tripped: true, ...(reason ? { reason } : {}), ...(detail ? { detail } : {}) };
-            }
+            if (tripped) return { emit: "", ...hitOf() };
             const res = visible.feed(chunk);
             if (res.tripped) {
                 tripped = true;
@@ -521,16 +972,20 @@ export function createGoogleDegradationBreaker(): GoogleDegradationBreaker {
             return res;
         },
         observeSignedVisible(chunk: string): GoogleDegradationHit {
-            if (tripped) {
-                return { tripped: true, ...(reason ? { reason } : {}), ...(detail ? { detail } : {}) };
-            }
-            return record(signed.feed(chunk));
+            if (tripped) return hitOf();
+            return record(visible.observeSignedVisible(chunk));
         },
         observeThinking(chunk: string): GoogleDegradationHit {
-            if (tripped) {
-                return { tripped: true, ...(reason ? { reason } : {}), ...(detail ? { detail } : {}) };
-            }
+            if (tripped) return hitOf();
             return record(thinking.feed(chunk));
+        },
+        flushThinking(): GoogleDegradationHit {
+            if (tripped) return hitOf();
+            return record(thinking.flush());
+        },
+        drainSafeHeld(): string {
+            if (tripped) return "";
+            return visible.drainSafeHeld();
         },
         flush(): string {
             if (tripped) return "";
