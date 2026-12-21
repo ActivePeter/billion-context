@@ -289,6 +289,13 @@ export interface LoopCtx {
      *  silently left zero bytes on disk to diagnose. Name is decided here;
      *  the callback must be best-effort (never throw into the stream path). */
     dumpSse?: (name: string, stream: ReadableStream<Uint8Array>) => void;
+    /** Per-round upstream abort hook: physically aborts the CURRENT round's
+     *  upstream fetch/stream without tripping clientAbort (so a degradation
+     *  trip ends the round with STOP instead of looking like a client
+     *  disconnect). Used only while the initial (host-supplied) upstream is
+     *  still in use; loop-originated fetches carry their own per-attempt
+     *  AbortController. */
+    abortUpstream?: () => void;
     /** #1843 L1: route identity for image-cost learning, resolved by the host
      *  at loop setup (the loop has no access to the provider route table):
      *  host = upstream hostname, fp = `${billing}:${cap}` fingerprint. When
@@ -371,7 +378,7 @@ export type ParsedStreamEvent =
     // (e.g. Anthropic's safeguard_results) — the loop replaces that frame with
     // a synthetic completion, so anything not carried here vanishes from the
     // client's view.
-    | { kind: "done"; finishReason?: string; suppressCompletion?: boolean; truncated?: boolean; thinking?: boolean; terminalExtra?: Record<string, unknown> }
+    | { kind: "done"; finishReason?: string; suppressCompletion?: boolean; truncated?: boolean; thinking?: boolean; terminalExtra?: Record<string, unknown>; suppressRetry?: boolean; degradationAborted?: boolean }
     | { kind: "error"; message: string }
 | { kind: "diag"; level: "info" | "warn"; message: string }
     // #1455: stateless marks an inert keep-alive frame (anthropic ping) whose
@@ -420,6 +427,10 @@ export interface ExtractedTextTriggers {
  */
 interface ParseStreamOpts {
     upstreamSignsThinking?: boolean;
+    /** Abort the current upstream attempt (adapter-triggered semantic
+     *  degradation). Wired by the loop to the per-attempt AbortController, or
+     *  to the host's round abort when the initial upstream is still in use. */
+    onAbortUpstream?: () => void;
 }
 
 export interface CompressLoopAdapter {
@@ -566,6 +577,12 @@ export async function* runCompressLoop(
     };
     let activeClearTimer: (() => void) | null = null;
     let currentUpstream = upstream;
+    // True until adoptUpstream() replaces the host-supplied initial upstream.
+    // While true, an adapter-initiated abort routes through ctx.abortUpstream
+    // (relay.ts round1Abort); afterwards it targets the current attempt's own
+    // AbortController created in fetchUpstream().
+    let usingInitialUpstream = true;
+    let currentAttemptAbort: AbortController | null = null;
     let roundBody: Record<string, unknown> = requestBody;
     const coreMessages: CoreMessage[] = [...ctx.messages];
     let degradedRetried = false;
@@ -677,6 +694,11 @@ export async function* runCompressLoop(
         // (the loop's own round budget already bounds amplification; arming the
         // hold from loop verdicts lets the relay's pre-forward gate protect the
         // NEXT client turn without changing loop behavior mid-flight).
+        // Per-attempt upstream abort: a degradation trip cancels THIS send's
+        // fetch/stream only — never the request-wide clientAbort signal.
+        const attemptAbort = new AbortController();
+        currentAttemptAbort = attemptAbort;
+        const attemptSignal = signal ? AbortSignal.any([signal, attemptAbort.signal]) : attemptAbort.signal;
         const throttledSend = fetchWithRetry(
             requestOptions.url,
             {
@@ -686,7 +708,7 @@ export async function* runCompressLoop(
                 ...(ctx.proxyUrl ? { dispatcher: proxyDispatcher(ctx.proxyUrl) } : {}),
             },
             undefined,
-            signal,
+            attemptSignal,
             (info) => {
                 if (info.status === 429) {
                     const modelScope = throttle429ModelScope(info.status, requestModel, info.detail);
@@ -722,6 +744,7 @@ export async function* runCompressLoop(
     // response (the incident's round-2 death left no bytes on disk at all).
     let loopFetchSeq = 0;
     const adoptUpstream = (respResult: { response: Response; clearTimer: () => void }): ReadableStream<Uint8Array> => {
+        usingInitialUpstream = false;
         let body = respResult.response.body as ReadableStream<Uint8Array>;
         if (activeClearTimer) activeClearTimer();
         activeClearTimer = respResult.clearTimer;
@@ -880,6 +903,11 @@ export async function* runCompressLoop(
             let suppressCompletion = false;
             let truncatedDone = false;
             let sawThinking = false;
+            // Degradation-guard terminal flags from the adapter's done event:
+            // suppressRetry blocks every retry shape; degradationAborted also
+            // blocks reRequest (the round ends with a clean STOP).
+            let suppressRetry = false;
+            let degradationAborted = false;
             // #821: on wires that stream reasoning verbatim (openai/anthropic) a thinking-only
             // turn marks output forwarded before done, making the #732 retry unreachable there.
             // Track model-VISIBLE output separately: a reasoning prefix is invisible to host turn
@@ -940,6 +968,8 @@ export async function* runCompressLoop(
                 suppressCompletion = false;
                 truncatedDone = false;
                 sawThinking = false;
+                suppressRetry = false;
+                degradationAborted = false;
                 forwardedFraming = false;
                 forwardedVisible = false;
                 unsignedThinkingOnWire = false;
@@ -953,7 +983,13 @@ export async function* runCompressLoop(
                 // stateful bytes. Tell the adapter whether this upstream is known to
                 // sign thinking, so it can keep round-2 thinking off the wire until
                 // the signature makes it valid (see ParseStreamOpts).
-                const parseOpts: ParseStreamOpts = { upstreamSignsThinking: historyHasSignedThinking || sawSignedThinkingThisTurn };
+                const parseOpts: ParseStreamOpts = {
+                    upstreamSignsThinking: historyHasSignedThinking || sawSignedThinkingThisTurn,
+                    onAbortUpstream: () => {
+                        if (usingInitialUpstream) ctx.abortUpstream?.();
+                        else currentAttemptAbort?.abort();
+                    },
+                };
                 for await (const ev of adapter.parseStream(currentUpstream, round, parseOpts)) {
                     if (signal?.aborted) break;
                     if (ev.kind === "text") {
@@ -1030,6 +1066,8 @@ export async function* runCompressLoop(
                         suppressCompletion = ev.suppressCompletion === true;
                         truncatedDone = ev.truncated === true;
                         sawThinking = ev.thinking === true;
+                        suppressRetry = ev.suppressRetry === true;
+                        degradationAborted = ev.degradationAborted === true;
                         if (ev.terminalExtra && Object.keys(ev.terminalExtra).length > 0) {
                             terminalExtra = { ...terminalExtra, ...ev.terminalExtra };
                         }
@@ -1126,6 +1164,9 @@ export async function* runCompressLoop(
                 // `truncatedDone` covers adapters that surface truncation as a synthetic
                 // failed done (responses) instead of ending with !sawDone (anthropic) —
                 // same retry, both shapes.
+                // Degradation-aborted rounds (Google guard) already ended with
+                // a clean STOP: no retry shape may re-open the upstream.
+                const degradeStop = suppressRetry || degradationAborted;
                 if (
                     (!sawDone || truncatedDone) &&
                     (!forwardedVisible && (!forwardedFraming || ctx.protocol === "openai" || ctx.protocol === "anthropic")) &&
@@ -1134,6 +1175,7 @@ export async function* runCompressLoop(
                     !signal?.aborted &&
                     !truncationRetried &&
                     !unsignedThinkingBarsRefetch &&
+                    !degradeStop &&
                     // #2701: on a threads-continue turn a byte-identical re-send
                     // re-continues this body's target — legal only while it is
                     // provably unconsumed (no response started since the send).
@@ -1197,7 +1239,8 @@ export async function* runCompressLoop(
                     !continuationRetried &&
                     // #2501: text before the open thinking block — same poisoned-block
                     // hazard as the blind shape; refuse and fall through to the error.
-                    !unsignedThinkingBarsRefetch
+                    !unsignedThinkingBarsRefetch &&
+                    !degradeStop
                 ) {
                     continuationRetried = true;
                     const tail = assistantText.length <= TRUNCATION_CONTINUATION_TAIL_CHARS
@@ -1248,7 +1291,8 @@ export async function* runCompressLoop(
                     // forwardedVisible: they need forwarded-not-parsed semantics.)
                     assistantText.trim().length === 0 &&
                     calls.length === 0 &&
-                    !signal?.aborted
+                    !signal?.aborted &&
+                    !degradeStop
                 ) {
                     degenerateRetried = true;
                     ctx.log(`[acp-loop] round ${round}: degenerate terminal turn (completed, zero visible output); retrying once with continuation nudge (#732/#821)`);
@@ -1324,7 +1368,8 @@ export async function* runCompressLoop(
                     // design, not a stalled handoff; retrying it breaks the
                     // compaction (the retry complies too → #870 error).
                     !requestExpectsProseSummary(lastUserSummaryInstruction(coreMessages)) &&
-                    !signal?.aborted
+                    !signal?.aborted &&
+                    !degradeStop
                 ) {
                     degenerateRetried = true;
                     if (stalledTail === "announce") {
@@ -1714,7 +1759,7 @@ export async function* runCompressLoop(
             // decides its next action (retry a different range, or stop). A failed
             // compress returns its failure as the tool output, so the model is not
             // blind to why it failed. MAX_LOOP_ROUNDS bounds runaway loops.
-            const reRequest = proxyResults.length > 0 && realCalls === 0;
+            const reRequest = proxyResults.length > 0 && realCalls === 0 && !degradationAborted;
             if (!reRequest) {
                 // #887: nothing is learned from a truncated stream — the
                 // window is a deployment property (#987), and stream cuts are

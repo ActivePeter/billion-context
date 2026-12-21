@@ -12,6 +12,7 @@ import {
 } from "../server/google-wire-injections.js";
 import { buildVisibilityMarker } from "./core.js";
 import { ACP_NAME_ALT, composeStreamFilters, createBiliArtifactFilter, createMarkerLineFilter, createTagEchoFilter } from "./tag-echo-filter.js";
+import { createGoogleDegradationBreaker } from "./google-degradation-guard.js";
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
 import { createSseFramer, sseEventData } from "../sse-util.js";
@@ -579,7 +580,7 @@ export function createGoogleAdapter(
             return rebuilt;
         },
 
-        async *parseStream(upstream, _round) {
+        async *parseStream(upstream, _round, opts) {
             const pending = new Map<number, FunctionCallBuffer>();
             const rawCallChunks: { json: string; parsed: Record<string, unknown>; callIndexes: number[] }[] = [];
             // #206/#717: strip model-imitated render tags and forged ACP
@@ -636,6 +637,32 @@ export function createGoogleAdapter(
                     if (clean.length > 0) {
                         yield { kind: "text", delta: clean, raw: buildChunk([{ text: clean }]) } as ParsedStreamEvent;
                     }
+                }
+            };
+            // Google SSE semantic degradation breaker: runs BEFORE turnBleed
+            // and tagFilter so a degenerate tail (newline snowball / forged
+            // closing tags) is cut at the semantic layer and never reaches
+            // either downstream filter or the client wire.
+            const degradation = createGoogleDegradationBreaker();
+            let degradationTripped = false;
+            let degradationReason = "";
+            const noteDegradation = (hit: { tripped: boolean; reason?: string; detail?: string }): boolean => {
+                if (!hit.tripped) return false;
+                if (!degradationTripped) {
+                    degradationTripped = true;
+                    degradationReason = hit.detail ? `${hit.reason ?? "degradation"}: ${hit.detail}` : (hit.reason ?? "degradation");
+                }
+                return true;
+            };
+            const flushDegradation = function* (): Generator<ParsedStreamEvent> {
+                if (degradationTripped) return;
+                const tail = degradation.flush();
+                if (tail.length === 0) return;
+                const fed = bleed.feed(tail);
+                if (fed.bled) turnBled = true;
+                const clean = tagFilter.push(fed.emit);
+                if (clean.length > 0) {
+                    yield { kind: "text", delta: clean, raw: buildChunk([{ text: clean }]) } as ParsedStreamEvent;
                 }
             };
             let callIndex = 0;
@@ -830,6 +857,7 @@ export function createGoogleAdapter(
 
                 const streamError = parsed.error;
                 if (streamError !== undefined && streamError !== null) {
+                    yield* flushDegradation();
                     yield* flushBleed();
                     yield* flushFilter();
                     if (lastUsage && !usageEmitted) {
@@ -854,6 +882,7 @@ export function createGoogleAdapter(
                 // A prompt the safety filter refused up front carries no
                 // candidate at all; the client needs the reason as a terminal.
                 if (blockReason && !candidate && !sawDone) {
+                    yield* flushDegradation();
                     yield* flushBleed();
                     yield* flushFilter();
                     sawDone = true;
@@ -886,6 +915,15 @@ export function createGoogleAdapter(
                 // rebuilt from this), and the filtered part is NOT forwarded
                 // ahead of settle (no double-send, no original-bytes leak).
                 let editedParts: GooglePart[] | null = null;
+                // Drop parts[i..] from the stored/replayed chunk while keeping
+                // earlier edits to preceding parts.
+                const truncatePartsAfter = (i: number): void => {
+                    if (editedParts === null) {
+                        editedParts = parts.slice(0, i);
+                    } else if (editedParts.length > i) {
+                        editedParts.length = i;
+                    }
+                };
                 for (let i = 0; i < parts.length; i++) {
                     const part = parts[i];
                     if (!part || typeof part !== "object") continue;
@@ -908,6 +946,12 @@ export function createGoogleAdapter(
                     }
                     if (typeof part.text !== "string" || part.text.length === 0) continue;
                     if (part.thought === true) {
+                        // Read-only observation (KDD #10 / #1960): thought bytes
+                        // are never mutated, only inspected for degradation.
+                        if (noteDegradation(degradation.observeThinking(part.text))) {
+                            truncatePartsAfter(i);
+                            break;
+                        }
                         sawReasoning = true;
                         // #1960: thought parts replay VERBATIM — never filtered
                         // (thoughtSignature is verified byte-for-byte; see the
@@ -927,13 +971,42 @@ export function createGoogleAdapter(
                     const signed = typeof part.thoughtSignature === "string" && part.thoughtSignature.length > 0;
                     let clean: string;
                     if (signed) {
+                        // Read-only observation: signed bytes stay untouched
+                        // (KDD #10 / #1960). On a trip the triggering part and
+                        // every later part are excluded from the chunk.
+                        if (noteDegradation(degradation.observeSignedVisible(part.text))) {
+                            truncatePartsAfter(i);
+                            break;
+                        }
                         // #1960: signature-bound text is forwarded verbatim —
                         // it cannot be truncated without desyncing the
                         // signature. Only its fence lines are tracked.
                         bleed.fenceSync(part.text);
                         clean = part.text;
                     } else {
-                        const fed = bleed.feed(part.text);
+                        // The degradation breaker sits BEFORE turnBleed and
+                        // tagFilter: only its safe prefix ever reaches them,
+                        // and a trip discards the degenerate tail.
+                        const dres = degradation.feed(part.text);
+                        if (dres.tripped) {
+                            noteDegradation(dres);
+                            let prefixClean = "";
+                            if (dres.emit.length > 0) {
+                                const safeFed = bleed.feed(dres.emit);
+                                if (safeFed.bled) turnBled = true;
+                                prefixClean = tagFilter.push(safeFed.emit);
+                            }
+                            if (prefixClean.length > 0) {
+                                editedParts ??= [...parts];
+                                if (editedParts.length > i + 1) editedParts.length = i + 1;
+                                editedParts[i] = { ...part, text: prefixClean };
+                                partEvents.push({ kind: "text", delta: prefixClean, rawHandled: true });
+                            } else {
+                                truncatePartsAfter(i);
+                            }
+                            break;
+                        }
+                        const fed = bleed.feed(dres.emit);
                         if (fed.bled) turnBled = true;
                         clean = tagFilter.push(fed.emit);
                     }
@@ -952,7 +1025,7 @@ export function createGoogleAdapter(
                     : parsed;
                 if (callIndexes.length > 0) {
                     rawCallChunks.push({ json: storedParsed === parsed ? json : JSON.stringify(storedParsed), parsed: storedParsed, callIndexes });
-                } else if (!hasCallPart && nonCallPartsOf(storedParsed).length > 0) {
+                } else if ((!hasCallPart || degradationTripped) && nonCallPartsOf(storedParsed).length > 0) {
                     if (partEvents.length === 0 && standaloneSigParts(parsed).length > 0) yield* flushFilter();
                     const raw = storedParsed === parsed ? rawBuf : sseFrame(storedParsed);
                     // A frame carrying prose is visible for the loop's retry
@@ -966,7 +1039,7 @@ export function createGoogleAdapter(
                 // and vanished from the client's stream. The complete frame
                 // above now owns their wire bytes; record the signatures once
                 // for the proxy-tool rebuild as well.
-                if (callIndexes.length === 0) {
+                if (callIndexes.length === 0 && !degradationTripped) {
                     const sigParts = standaloneSigParts(parsed);
                     if (sigParts.length > 0) {
                         for (const sp of sigParts) {
@@ -978,7 +1051,8 @@ export function createGoogleAdapter(
                     yield { kind: "meta", chunk: rawBuf, firstRoundOnly: true } as ParsedStreamEvent;
                 }
 
-                if (finishReason && !sawDone) {
+                if (finishReason && !sawDone && !degradationTripped) {
+                    yield* flushDegradation();
                     yield* flushBleed();
                     yield* flushFilter();
                     yield* settleToolCalls();
@@ -1007,16 +1081,42 @@ export function createGoogleAdapter(
                         yield { kind: "done", finishReason, ...(truncated ? { truncated: true } : {}) } as ParsedStreamEvent;
                     }
                 }
-                // #7416: the turn bled — stop reading the upstream here; the
-                // post-loop block settles the round with STOP.
-                if (turnBled) break;
+                // #7416: the turn bled — or the Google degradation guard
+                // tripped — stop reading the upstream here; the post-loop
+                // block settles the round with STOP (and aborts upstream).
+                if (degradationTripped || turnBled) break;
             }
 
+            // Google SSE semantic degradation: the for-await loop was exited
+            // above BEFORE cancelling/aborting the upstream. The degenerate
+            // tail never reached the client, and the round ends with a clean
+            // STOP that suppresses every core retry path and reRequest.
+            if (degradationTripped && !sawDone) {
+                void upstream.cancel().catch(() => {});
+                opts?.onAbortUpstream?.();
+                // Flush turnBleed/tagFilter only — NEVER the degradation
+                // breaker, whose held tail was discarded on the trip.
+                yield* flushBleed();
+                yield* flushFilter();
+                yield* settleToolCalls();
+                yield {
+                    kind: "diag",
+                    level: "warn",
+                    message: `[degradation-guard] tripped (${degradationReason || "degradation"}); aborted upstream and ended turn with STOP`,
+                } as ParsedStreamEvent;
+                if (lastUsage && !usageEmitted) {
+                    usageEmitted = true;
+                    yield usageEvent();
+                }
+                sawDone = true;
+                yield { kind: "done", finishReason: "STOP", suppressRetry: true, degradationAborted: true } as ParsedStreamEvent;
+            }
             // #7416: a hallucinated turn bleed ends the round here. The
             // post-bleed parts never entered pending, so settle only sees
             // the real turn's calls; the held bleed tail is discarded.
             if (turnBled && !sawDone) {
                 void upstream.cancel().catch(() => {});
+                opts?.onAbortUpstream?.();
                 yield* flushFilter();
                 yield* settleToolCalls();
                 if (lastUsage && !usageEmitted) {
@@ -1031,6 +1131,7 @@ export function createGoogleAdapter(
             }
             // A stream that died mid-flight still has to hand the client the
             // usage it reported, and a held-back filter tail must not be lost.
+            yield* flushDegradation();
             yield* flushBleed();
             yield* flushFilter();
             if (!sawDone && lastUsage && !usageEmitted) {

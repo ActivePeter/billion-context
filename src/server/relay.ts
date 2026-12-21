@@ -1175,6 +1175,13 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     const clientAbort = new AbortController();
     registerRequestAbort(res, clientAbort);
     if (clientAbort.signal.aborted) return;
+    // Round-1 upstream abort: the loop's semantic degradation guard can end
+    // Round 1 with STOP and must physically abort the initial upstream
+    // fetch/stream WITHOUT tripping clientAbort (which would be logged and
+    // accounted as a client disconnect). Loop-originated fetches carry their
+    // own per-attempt AbortController inside core.ts.
+    const round1Abort = new AbortController();
+    const round1Signal = AbortSignal.any([clientAbort.signal, round1Abort.signal]);
     res.on("close", () => {
         if (!res.writableEnded) {
             // #1647: without this, a client killed by its own undici bodyTimeout
@@ -1357,7 +1364,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         const lane = prepared?.sidePassthrough ? "side" : prepared ? "main" : "passthrough";
         const fetchPromise = fetchWithCodexCatalogCache(signal => fetchWithTransportRetry(upstreamUrl, init, undefined, signal, (info) => {
             log("warn", `[${prepared?.session.id ?? "unknown"}] [acp-proxy] upstream ${info.detail}; retrying in ${info.delayMs}ms (attempt ${info.attempt}/${info.maxAttempts})`);
-        }), upstreamUrl, init, clientAbort.signal, log);
+        }), upstreamUrl, init, round1Signal, log);
         const firstByteTimer = armFirstByteWatchdog({ url: upstreamUrl, method: req.method ?? "UNKNOWN", lane, sessionId: prepared?.session.id ?? "passthrough", log, signal: clientAbort.signal });
         try {
             upstreamResult = await fetchPromise;
@@ -1484,7 +1491,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     if (fixed.rewritten === 0) return "other";
                     let r: Awaited<ReturnType<typeof fetchWithTimeout>>;
                     try {
-                        r = await fetchWithTimeout(upstreamUrl, { ...init, body: await finalizeEgress(fixed.body) }, undefined, clientAbort.signal);
+                        r = await fetchWithTimeout(upstreamUrl, { ...init, body: await finalizeEgress(fixed.body) }, undefined, round1Signal);
                     } catch {
                         return "other"; // transport failure — keep the original 400
                     }
@@ -1582,7 +1589,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             if (strippedPckBody !== null && !contentWall) {
                 let retried: Awaited<ReturnType<typeof fetchWithTimeout>> | null = null;
                 try {
-                    retried = await fetchWithTimeout(upstreamUrl, { ...init, body: await finalizeEgress(strippedPckBody) }, undefined, clientAbort.signal);
+                    retried = await fetchWithTimeout(upstreamUrl, { ...init, body: await finalizeEgress(strippedPckBody) }, undefined, round1Signal);
                 } catch {
                     retried = null; // transport failure — inconclusive, original 400 stands
                 }
@@ -1662,7 +1669,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                         // like the other five recovery re-sends (was an inline
                         // applyResign+v1Wrap that bypassed both the Phase-1 chokepoint
                         // and the user transform pipeline). Unconfigured = byte-identical.
-                        retried = await fetchWithTimeout(upstreamUrl, { ...init, body: await finalizeEgress(dropped.body) }, undefined, clientAbort.signal);
+                        retried = await fetchWithTimeout(upstreamUrl, { ...init, body: await finalizeEgress(dropped.body) }, undefined, round1Signal);
                     } catch {
                         retried = null; // transport failure — inconclusive, original 400 stands
                     }
@@ -1897,7 +1904,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 const armedWindow = overflowInfo.window ?? (s.stats.lastInputTokensSource === "overflow-arm" ? Math.floor(s.stats.lastInputTokens * 0.9) : undefined);
                 // Keep the latest complete upstream verdict if recovery cannot continue.
                 const resendOverflow = async (retryBody: string | Buffer): Promise<ContextOverflowInfo | null> => {
-                    const retried = await fetchWithTimeout(upstreamUrl, { ...init, body: await finalizeEgress(retryBody) }, undefined, clientAbort.signal);
+                    const retried = await fetchWithTimeout(upstreamUrl, { ...init, body: await finalizeEgress(retryBody) }, undefined, round1Signal);
                     upstreamResult.clearTimer();
                     if (retried.response.ok) {
                         wireBody = retryBody; // #1900: the accepted body is the next wire base
@@ -2283,7 +2290,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     upstreamUrl,
                     reqHeaders: buildForwardHeaders(headers), resign: applyResign,
                     proxyUrl,
-                    signal: clientAbort.signal,
+                    signal: round1Signal,
                     session: prepared.session,
                     log,
                     model: prepared.model ?? prepared.google?.model,
@@ -2458,7 +2465,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 upstreamUrl,
                 reqHeaders: buildForwardHeaders(headers), resign: applyResign,
                 proxyUrl,
-                signal: clientAbort.signal,
+                signal: round1Signal,
                 session: prepared.session,
                 log,
                 model: prepared.model ?? prepared.google?.model,
@@ -2828,7 +2835,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             const loopBillingUpstream = route?.rewrittenUrl ?? (/^https?:\/\//i.test(req.url ?? "") ? req.url ?? undefined : opts.upstream);
             const loop = runCompressLoop(
                 responseBody,
-                { core, config, messages: prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages, compressMessages: prepared.originalMessages, session: prepared.session, reply, log: ctx.log, proxyUrl, skippedProxy, upstreamOrigin: targetOrigin, protocol: prepared.protocol, textProtocol, debug: opts.debug, refreshFolded, separatorSlots: () => loopSeparatorSlots, replayedGoogleInjections: () => (compatDropPaths.length > 0 ? undefined : loopGoogleReplayedProvenance), visibilityMarkers, dumpSse: loopDumpDir ? (name, stream) => dumpStreamToFile(stream, loopDumpDir, name) : undefined, imageLearn: { host: upstreamHost(loopBillingUpstream), fp: `${imageBillingFor(opts, loopBillingUpstream)}:${imageTokenCapFor(opts, loopBillingUpstream)}` } },
+                { core, config, messages: prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages, compressMessages: prepared.originalMessages, session: prepared.session, reply, log: ctx.log, proxyUrl, skippedProxy, upstreamOrigin: targetOrigin, protocol: prepared.protocol, textProtocol, debug: opts.debug, refreshFolded, separatorSlots: () => loopSeparatorSlots, replayedGoogleInjections: () => (compatDropPaths.length > 0 ? undefined : loopGoogleReplayedProvenance), visibilityMarkers, dumpSse: loopDumpDir ? (name, stream) => dumpStreamToFile(stream, loopDumpDir, name) : undefined, abortUpstream: () => round1Abort.abort(), imageLearn: { host: upstreamHost(loopBillingUpstream), fp: `${imageBillingFor(opts, loopBillingUpstream)}:${imageTokenCapFor(opts, loopBillingUpstream)}` } },
                 parsedReq,
                 // #3280: egress goes out enveloped via wireTransform, so every
                 // round-2+ response comes back enveloped too — unwrap at the loop's

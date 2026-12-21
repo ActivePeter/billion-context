@@ -105,6 +105,21 @@ const CORPUS: Array<{ name: string; text: string }> = [
     { name: "dead unit prose follow #4164", text: " m1234\x3c/ap\x3cdiv\x3emore" },
     { name: "dead unit dangling lt #4164", text: " m1234\x3c/ap\x3c" },
     { name: "dead unit non-acplike close #4164", text: " m1234\x3c/ap\x3c/div\x3e" },
+    // Fix 1A: line-start ref-only PAIRED / DEGEN_PAIR drop + one trailing
+    // \r?\n (LF, CRLF, split CR/LF, extra newline preserved, mid-line kept,
+    // empty body, self-close + paired, LONE_OPEN swallow, #1720 prose body).
+    { name: "Fix 1A line-start pair LF", text: "\x3cacp tokens=\"2\" type=\"text\"\x3em00123\x3c/acp\x3e\nHello." },
+    { name: "Fix 1A line-start pair CRLF", text: "\x3cacp tokens=\"2\" type=\"text\"\x3em00123\x3c/acp\x3e\r\nHello." },
+    { name: "Fix 1A line-start pair extra newline", text: "\x3cacp tokens=\"2\" type=\"text\"\x3em00123\x3c/acp\x3e\n\nHello." },
+    { name: "Fix 1A line-start pair trailing CR", text: "\x3cacp tokens=\"2\" type=\"text\"\x3em00123\x3c/acp\x3e\rHello." },
+    { name: "Fix 1A line-start pair CR only EOF", text: "\x3cacp tokens=\"2\" type=\"text\"\x3em00123\x3c/acp\x3e\r" },
+    { name: "Fix 1A line-start pair two pairs", text: "\x3cacp tokens=\"2\" type=\"text\"\x3em00123\x3c/acp\x3e\n\x3cacp tokens=\"3\" type=\"text\"\x3em00124\x3c/acp\x3e\r\nHello." },
+    { name: "Fix 1A mid-line pair", text: "before \x3cacp tokens=\"2\" type=\"text\"\x3em00123\x3c/acp\x3e\nafter" },
+    { name: "Fix 1A empty body pair", text: "\x3cacp tokens=\"2\" type=\"text\"\x3e\x3c/acp\x3e\nHello." },
+    { name: "Fix 1A self close + paired", text: "\x3cacp tokens=\"2\" type=\"text\"/\x3e\n\x3cacp tokens=\"3\" type=\"text\"\x3em00123\x3c/acp\x3e\nHello." },
+    { name: "Fix 1A degen pair LF", text: "\x3cacp tokens=\"2\" type=\"text\"\x3em00123\x3c/div\x3e\nHello." },
+    { name: "Fix 1A bare open degen CRLF", text: "\x3cacp\x3em00123\x3c/div\x3e\r\nHello." },
+    { name: "Fix 1A wrapped prose body", text: "\x3cacp tokens=\"2\" type=\"text\"\x3e\nbody prose\n\x3c/acp\x3e\nnext." },
 ];
 
 test("tag-echo filter: chunk-boundary determinism (same input, any chunking, byte-identical output)", () => {

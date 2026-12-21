@@ -811,7 +811,11 @@ test("anthropic adapter keeps prose after a self-closing echo (#2348)", async ()
 const C_SPECIMEN = `${OPEN}tokens="38" string="true"\x3em00282${CLOSE}\n${OPEN}tokens="44" type="text"\x3em00281${LT}/\uFF1C\uFF1CDSML\uFF1C\uFF1C parameter>`;
 
 test("fullwidth-corrupt close dies atomically with its ref span, whole-text (#2348 §4)", () => {
-    assert.equal(stripAcpTags(C_SPECIMEN), "\n", "both spans go, only the newline survives");
+    assert.equal(
+        stripAcpTags(C_SPECIMEN),
+        "",
+        "both spans go; the line-start ref-only tag eats its trailing newline, and the degen-pair inherits the line start",
+    );
     assert.equal(stripAcpTags(`lead ${C_SPECIMEN} tail`), "lead \n tail", "no orphan ref+close residue");
 });
 
@@ -1190,4 +1194,87 @@ test("#2769: flush() can return non-orphan prose after a non-empty release with 
     const tail = f.flush();
     assert.equal(tail, "    ", "the held remainder resolves as content at EOF");
     assert.equal(isOrphanMarkupText(tail), false, "that content is NOT orphan markup — the pipe must count it as prose");
+});
+
+// Fix 1A: a line-start ref-only PAIRED tag or DEGEN_PAIR discards at most ONE
+// immediately following \r?\n in BOTH batch and streaming. Positive cases eat
+// the newline; negatives keep it (mid-line tags, extra blank lines, empty-body
+// pairs, #1720 prose-wearing pairs, #2348 SELF_CLOSE, non-LF after \r).
+function assertStreamBatchParity(input: string, expected: string, label = ""): void {
+    assert.equal(stripAcpTags(input), expected, `${label} whole-text: input=${JSON.stringify(input)}`);
+    for (let split = 0; split <= input.length; split++) {
+        const f = createTagEchoFilter();
+        const out = f.push(input.slice(0, split)) + f.push(input.slice(split)) + f.flush();
+        assert.equal(out, expected, `${label} split=${split} input=${JSON.stringify(input)}`);
+    }
+    for (const size of [1, 2, 3, 5, 7]) {
+        const f = createTagEchoFilter();
+        let out = "";
+        for (let i = 0; i < input.length; i += size) out += f.push(input.slice(i, i + size));
+        out += f.flush();
+        assert.equal(out, expected, `${label} chunk=${size} input=${JSON.stringify(input)}`);
+    }
+}
+
+test("Fix 1A: line-start ref-only PAIRED eats one trailing \\r?\\n (batch + streaming, every split)", () => {
+    const pair = (body: string, attrs = `tokens="2" type="text"`) => `${OPEN}${attrs}\x3e${body}${CLOSE}`;
+    assertStreamBatchParity(`${pair("m00001")}\nHello`, "Hello", "LF");
+    assertStreamBatchParity(`${pair("m00001")}\r\nHello`, "Hello", "CRLF");
+    assertStreamBatchParity(`${pair("m00001")}\n\nHello`, "\nHello", "one extra newline kept");
+    assertStreamBatchParity(`${pair("m00001")}\n\n\nHello`, "\n\nHello", "two extra newlines kept");
+    assertStreamBatchParity(`${pair("m00001")}\n${pair("m00002", `tokens="3" type="text"`)}\r\nHello`, "Hello", "two pairs");
+    assertStreamBatchParity(`${pair("m00001 m00002")}\nHello`, "Hello", "refs run");
+    assertStreamBatchParity(`${pair("m00001")}\n`, "", "tag + LF only");
+    assertStreamBatchParity(`${pair("m00001")}\r`, "\r", "trailing CR at EOF is content");
+    assertStreamBatchParity(`${pair("m00001")}\rX`, "\rX", "CR not followed by LF is content");
+    assertStreamBatchParity(`${pair("m00001")}\n`, "", "LF at EOF");
+    // negatives: mid-line tag keeps its newline; empty body is not ref-only.
+    assertStreamBatchParity(`before ${pair("m00001")}\nafter`, "before \nafter", "mid-line");
+    assertStreamBatchParity(`${pair("")}\nHello`, "\nHello", "empty body");
+    // #1720 prose-wearing pair is untouched, including its trailing newline.
+    assertStreamBatchParity(`${OPEN}tokens="2" type="text"\x3e\n正文段落\n${CLOSE}`, "\n正文段落\n", "#1720 body");
+    assertStreamBatchParity(`${OPEN}tokens="2" type="text"\x3e\n正文段落\n${CLOSE}\nnext`, "\n正文段落\n\nnext", "#1720 keeps newline");
+    // #2348 SELF_CLOSE still drops alone, keeping its newlines; a following
+    // paired tag sees the line start the self-close text did not consume
+    // (stripPass's PAIRED pass runs before the SELF_CLOSE pass).
+    assertStreamBatchParity(`${OPEN}tokens="2" type="text"/>\n\nHello`, "\n\nHello", "SELF_CLOSE newlines");
+    assertStreamBatchParity(`${OPEN}tokens="2" type="text"/>\n${pair("m00001")}\nHello`, "\nHello", "SELF_CLOSE + PAIRED");
+    assertStreamBatchParity(`x ${OPEN}tokens="2" type="text"/>\n${pair("m00001")}\nHello`, "x \nHello", "mid-line SELF_CLOSE + PAIRED");
+    // tcHold path (absorb instructed): the pre-open prose releases on the first
+    // push so lineStartForPair must track the emitted non-newline tail.
+    const absorb = createTagEchoFilter(undefined, undefined, true);
+    const s1 = `${pair("")} X`;
+    const s2 = `${pair("m00001")}\nEnd`;
+    assert.equal(absorb.push(s1) + absorb.push(s2) + absorb.flush(), stripAcpTags(s1 + s2));
+});
+
+test("Fix 1A: line-start DEGEN_PAIR eats one trailing \\r?\\n, including bare-open and swallow paths", () => {
+    const open = `${OPEN}tokens="2" type="text"\x3e`;
+    const degen = (body: string) => `${open}${body}\x3c/bad\x3e`;
+    assertStreamBatchParity(`${degen("m00001")}\nHello`, "Hello", "degen LF");
+    assertStreamBatchParity(`${degen("m00001")}\r\nHello`, "Hello", "degen CRLF");
+    assertStreamBatchParity(`${degen("m00001")}\n\nHello`, "\nHello", "degen extra newline");
+    assertStreamBatchParity(`x ${degen("m00001")}\nHello`, "x \nHello", "degen mid-line");
+    // #2348 §4 fullwidth corrupt close at line start.
+    assertStreamBatchParity(
+        `${OPEN}tokens="38" string="true"\x3em00282${CLOSE}\n${OPEN}tokens="44" type="text"\x3em00281${LT}/＜＜DSML＜＜ parameter>`,
+        "",
+        "fullwidth specimen",
+    );
+    // Bare LONE_OPEN + single-ref degen close (streaming direct degen path).
+    assertStreamBatchParity(`\x3cacp\x3em00001\x3c/bad\x3e\nHello`, "Hello", "bare open degen");
+    // LONE_OPEN attrs + refs-only body closed later (swallow resolution path).
+    const f = createTagEchoFilter();
+    const whole = `${OPEN}tokens="2" type="text"\x3em00001${CLOSE}\r\nHello`;
+    let out = "";
+    for (const ch of whole) out += f.push(ch);
+    out += f.flush();
+    assert.equal(out, "Hello", "byte-by-byte LONE_OPEN swallow + CRLF split");
+    // pending() reports a held trailing CR until it resolves.
+    const g = createTagEchoFilter();
+    assert.equal(g.push(`${OPEN}tokens="2" type="text"\x3em00001${CLOSE}\r`), "");
+    assert.equal(g.pending(), true, "held trailing CR keeps pending() true");
+    assert.equal(g.push("\nHello"), "Hello");
+    assert.equal(g.pending(), false);
+    assert.equal(g.flush(), "");
 });
