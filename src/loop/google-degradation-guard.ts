@@ -370,18 +370,41 @@ function createVisibleMachine(): {
             nlHeld = "";
         }
         nlCount = 0;
-        fhEmitUnemitted();
+        const items = fhItems;
         fhItems = [];
         fhPhase = "overflow";
         fhOverflowInDelim = fromDelim;
         if (fromDelim) {
+            for (const it of items) {
+                if (!it.emitted && it.src === "u") emit(it.ch);
+            }
             if (src === "u" && canEmit) emit(ch);
-        } else {
-            // The char that triggers overflow is an info-string char: route it
-            // through the visible tag path so a closing tag starting right at
-            // the boundary is still observed.
-            processTaggedChar(ch, src, canEmit);
+            return;
         }
+        // Emit leading spaces and the opening fence delimiter verbatim, then
+        // scan every buffered info-string char through processTaggedChar so
+        // forged closing tags hidden inside the first 128 chars cannot bypass
+        // detection (only emitting chars not already released by drainSafeHeld).
+        let passedSpaces = false;
+        let delimLeft = fhRun;
+        for (const it of items) {
+            if (!passedSpaces && it.ch === " ") {
+                if (!it.emitted && it.src === "u") emit(it.ch);
+                continue;
+            }
+            passedSpaces = true;
+            if (delimLeft > 0) {
+                delimLeft--;
+                if (!it.emitted && it.src === "u") emit(it.ch);
+                continue;
+            }
+            processTaggedChar(it.ch, it.src, !it.emitted);
+            if (tripped) return;
+        }
+        // The char that triggers overflow is an info-string char: route it
+        // through the visible tag path so a closing tag starting right at
+        // the boundary is still observed.
+        processTaggedChar(ch, src, canEmit);
     };
 
     const resolveTickRun = (): void => {
@@ -780,6 +803,7 @@ function createVisibleMachine(): {
             if (crHeld !== "") {
                 const cr = crHeld;
                 crHeld = "";
+                nlCount = 0;
                 if (cr.src === "u" && cr.emit) emit("\r");
                 atLineStart = false;
                 inlineTickCount = 0;
@@ -788,10 +812,12 @@ function createVisibleMachine(): {
                 dfaState = "idle";
                 dfaPrevSlash = false;
             }
-            if (tagPending.length > 0) {
-                emit(tagPending);
-                tagPending = "";
-            }
+            // Deliberately keep `tagPending` (<= 17 bytes, strictly `<`-prefixed
+            // candidate for a forged closing tag) held across part boundaries:
+            // releasing it early while keeping `tagBuf` would leak a partial
+            // forged closing tag (e.g. `</SYSTEM_`) to the client if the closing
+            // half arrives after a thought/signed part and trips. It releases
+            // cleanly on mismatch or flush().
             if (fhPhase !== "idle" && fhPhase !== "overflow") {
                 for (const it of fhItems) {
                     if (!it.emitted) {

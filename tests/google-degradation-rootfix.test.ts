@@ -1712,3 +1712,125 @@ test("guard v4: drainSafeHeld resolving a bare \\r resets inline backtick state 
     assert.equal(rSig.tripped, true, "signed observation after drained CR sees both closing tags");
     assert.equal(rSig.reason, "forged-system-message");
 });
+
+// =========================================================================
+// R1 review fixes: standaloneSig non-destructive drain & ordering (A-M1/B-M3),
+// lastUnsignedIdx immutability (A-M2/B-M5), streamError/blockReason trip guard
+// (A-M3/B-M4), fhStartOverflow prefix scan (B-M1), tagPending hold (B-M6)
+// =========================================================================
+
+test("guard R1: fhStartOverflow scans buffered info-string chars inside first 128 chars (B-M1)", () => {
+    const sysOverflow = createGoogleDegradationBreaker();
+    const rSys = sysOverflow.feed("```" + SYS_CLOSE.repeat(7) + "aaaaaa" + "x");
+    assert.equal(rSys.tripped, true, "forged closing tags inside the first 128 chars trip on overflow");
+    assert.equal(rSys.reason, "forged-system-message");
+    assert.ok(rSys.emit.split(SYS_CLOSE).length - 1 <= 1, "client receives at most the first tag before cut");
+
+    const acpOverflow = createGoogleDegradationBreaker();
+    const rAcp = acpOverflow.feed("   ~~~" + ACP_CLOSE + ACP_CLOSE + "a".repeat(120));
+    assert.equal(rAcp.tripped, true, "orphan acp closing tags inside first 128 chars trip on overflow");
+    assert.equal(rAcp.reason, "forged-acp-close");
+    assert.equal(rAcp.emit.includes(ACP_CLOSE + ACP_CLOSE), false, "second orphan close never reaches client");
+
+    // Negative control: normal long fence-head info string without forged tags streams cleanly.
+    const normal = createGoogleDegradationBreaker();
+    const okLine = "```" + "lang-".repeat(30) + "\n";
+    const rOk = normal.feed(okLine);
+    assert.equal(rOk.tripped, false);
+    assert.equal(rOk.emit, okLine);
+});
+
+test("guard R1: drainSafeHeld keeps partial closing tag held across part boundary (B-M6)", () => {
+    const half = SYS_CLOSE.slice(0, 9);
+    const rest = SYS_CLOSE.slice(9);
+    const g = createGoogleDegradationBreaker();
+    const r1 = g.feed("ok " + SYS_CLOSE + " gap " + half);
+    assert.equal(r1.tripped, false);
+    assert.equal(r1.emit, "ok " + SYS_CLOSE + " gap ", "partial second tag stays held in tagPending");
+    assert.equal(g.drainSafeHeld(), "", "drainSafeHeld does not leak partial forged closing tag");
+    const r2 = g.observeSignedVisible(rest + " tail");
+    assert.equal(r2.tripped, true, "completing the forged closing tag in signed text trips");
+    assert.equal(r2.reason, "forged-system-message");
+    assert.equal(g.flush(), "", "discarded partial tag never flushes after trip");
+
+    // Negative control: harmless trailing '<' held across drainSafeHeld releases intact on mismatch or flush.
+    const benign = createGoogleDegradationBreaker();
+    const b1 = benign.feed("x <");
+    assert.equal(b1.emit, "x ");
+    assert.equal(benign.drainSafeHeld(), "");
+    const b2 = benign.feed(" y");
+    assert.equal(b2.tripped, false);
+    assert.equal(b2.emit, "< y", "harmless '<' releases intact on mismatch");
+
+    const benignEof = createGoogleDegradationBreaker();
+    assert.equal(benignEof.feed("x <").emit, "x ");
+    assert.equal(benignEof.drainSafeHeld(), "");
+    assert.equal(benignEof.flush(), "<", "harmless '<' releases intact on flush");
+});
+
+test("adapter R1: standaloneSig preserves nlCount continuity and mixed-frame ordering (A-M1/B-M3)", async () => {
+    // A-M1: mid-stream standaloneSig must NOT reset nlCount (10 + sig + 10 >= 15 trips).
+    const splitNl = await runAdapterFrames([
+        chunkFrame([{ text: "hello" + "\n".repeat(10) }]),
+        chunkFrame([{ thoughtSignature: "mid-sig" }]),
+        chunkFrame([{ text: "\n".repeat(10) + "never" }]),
+        chunkFrame([], "STOP"),
+    ]);
+    assert.equal(splitNl.abortCalls, 1, "consecutive newlines across standaloneSig still trip degradation");
+    assert.equal(splitNl.doneEvents.length, 1);
+    assert.equal(splitNl.doneEvents[0]!.finishReason, "STOP");
+    assert.equal(splitNl.doneEvents[0]!.degradationAborted, true);
+    assert.equal(splitNl.doneEvents[0]!.suppressRetry, true);
+    assert.equal(splitNl.view.raw.includes("never"), false);
+
+    // B-M3: same-frame [unsigned_text_ending_in_nl, standaloneSig] drains '\n' into unsigned part before sig.
+    const mixed = await runAdapterFrames([
+        chunkFrame([{ text: "hello\n" }, { thoughtSignature: "sig-same-frame" }]),
+        chunkFrame([{ text: "world" }], "STOP"),
+    ]);
+    assert.equal(mixed.abortCalls, 0);
+    assert.equal(mixed.doneEvents.length, 1);
+    assert.equal(mixed.doneEvents[0]!.finishReason, "STOP");
+    const firstFrameIdx = mixed.view.raw.indexOf("sig-same-frame");
+    const helloNlIdx = mixed.view.raw.indexOf("hello\\n");
+    assert.ok(helloNlIdx >= 0 && firstFrameIdx > helloNlIdx, "newline stays inside unsigned part ahead of standaloneSig in same frame");
+    assert.equal(mixed.events.some((e) => e.kind === "standalone_signature" && e.signature === "sig-same-frame"), true);
+});
+
+test("adapter R1: signed text part never becomes lastUnsignedIdx target (A-M2/B-M5)", async () => {
+    const run = await runAdapterFrames([
+        chunkFrame([
+            { text: "prefix\n" },
+            { text: "signed-body", thoughtSignature: "SIG-IMMUTABLE" },
+            { thought: true, text: "thinking step" },
+        ]),
+        chunkFrame([{ text: " done" }], "STOP"),
+    ]);
+    assert.equal(run.abortCalls, 0);
+    assert.equal(run.view.raw.includes("\"text\":\"signed-body\",\"thoughtSignature\":\"SIG-IMMUTABLE\""), true, "signed part bytes remain untouched");
+    assert.equal(run.view.raw.includes("\"text\":\"prefix\\n\""), true, "drained newline attaches to unsigned part, never signed part");
+});
+
+test("adapter R1: streamError and blockReason honor degradationTripped from thinking flush (A-M3/B-M4)", async () => {
+    const errRun = await runAdapterFrames([
+        chunkFrame([{ thought: true, text: SYS_CLOSE + "\n" + SYS_CLOSE + "\n" + SYS_CLOSE }]),
+        sse({ error: { code: 500, status: "INTERNAL", message: "upstream boom" } }),
+    ]);
+    assert.equal(errRun.abortCalls, 1, "degradation trip on streamError flushes and aborts upstream");
+    assert.equal(errRun.events.some((e) => e.kind === "error"), false, "degradation trip suppresses raw error event");
+    assert.equal(errRun.doneEvents.length, 1);
+    assert.equal(errRun.doneEvents[0]!.finishReason, "STOP");
+    assert.equal(errRun.doneEvents[0]!.suppressRetry, true);
+    assert.equal(errRun.doneEvents[0]!.degradationAborted, true);
+
+    const blockRun = await runAdapterFrames([
+        chunkFrame([{ thought: true, text: SYS_CLOSE + "\n" + SYS_CLOSE + "\n" + SYS_CLOSE }]),
+        sse({ promptFeedback: { blockReason: "SAFETY" } }),
+    ]);
+    assert.equal(blockRun.abortCalls, 1, "degradation trip on blockReason flushes and aborts upstream");
+    assert.equal(blockRun.doneEvents.length, 1);
+    assert.equal(blockRun.doneEvents[0]!.finishReason, "STOP");
+    assert.equal(blockRun.doneEvents[0]!.suppressRetry, true);
+    assert.equal(blockRun.doneEvents[0]!.degradationAborted, true);
+    assert.equal(blockRun.view.raw.includes("SAFETY"), false, "blockReason frame is suppressed once degradation tripped");
+});

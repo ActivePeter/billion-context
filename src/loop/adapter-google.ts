@@ -890,6 +890,7 @@ export function createGoogleAdapter(
                 const streamError = parsed.error;
                 if (streamError !== undefined && streamError !== null) {
                     yield* flushDegradation();
+                    if (degradationTripped || turnBled) break;
                     yield* flushBleed();
                     yield* flushFilter();
                     if (lastUsage && !usageEmitted) {
@@ -915,6 +916,7 @@ export function createGoogleAdapter(
                 // candidate at all; the client needs the reason as a terminal.
                 if (blockReason && !candidate && !sawDone) {
                     yield* flushDegradation();
+                    if (degradationTripped || turnBled) break;
                     yield* flushBleed();
                     yield* flushFilter();
                     sawDone = true;
@@ -967,7 +969,15 @@ export function createGoogleAdapter(
                     // functionCall parts alike — belongs to a turn that never
                     // happened. Drop every later part in this chunk.
                     if (turnBled) continue;
-                    // Leaving a thought run to ANY non-thought part finalizes
+                    // Skip empty-shell parts (no call, no text, no signature)
+                    // before checking thought-run transitions so an empty part
+                    // between two thought deltas does not prematurely flush
+                    // thinking.lineBuf.
+                    const hasText = typeof part.text === "string" && part.text.length > 0;
+                    const hasSig = typeof part.thoughtSignature === "string" && part.thoughtSignature.length > 0;
+                    const fc = part.functionCall as { name?: unknown; args?: unknown; id?: unknown } | undefined;
+                    if (!fc && !hasText && !hasSig) continue;
+                    // Leaving a thought run to ANY non-thought payload finalizes
                     // the trailing thinking line (a 3rd standalone closing tag
                     // without a newline must not escape via part boundaries).
                     const thoughtPart = part.thought === true;
@@ -978,7 +988,6 @@ export function createGoogleAdapter(
                             break;
                         }
                     }
-                    const fc = part.functionCall as { name?: unknown; args?: unknown; id?: unknown } | undefined;
                     if (fc) {
                         const idx = callIndex++;
                         callIndexes.push(idx);
@@ -991,7 +1000,28 @@ export function createGoogleAdapter(
                         });
                         continue;
                     }
-                    if (typeof part.text !== "string" || part.text.length === 0) continue;
+                    if (typeof part.text !== "string" || part.text.length === 0) {
+                        // Standalone signature part (hasSig === true): drain safe
+                        // held unsigned bytes BEFORE this part without calling
+                        // degradation.flush(), preserving nlCount/tagBuf/fence
+                        // continuity and exact wire ordering on mixed frames.
+                        const drained = takeDegradationHeldClean();
+                        if (drained.length > 0) {
+                            if (lastUnsignedIdx >= 0) {
+                                editedParts ??= [...parts];
+                                const prev = editedParts[lastUnsignedIdx]!;
+                                editedParts[lastUnsignedIdx] = { ...prev, text: (prev.text ?? "") + drained };
+                                partEvents.push({ kind: "text", delta: drained, rawHandled: true });
+                            } else {
+                                yield { kind: "text", delta: drained, raw: buildChunk([{ text: drained }]) } as ParsedStreamEvent;
+                            }
+                        }
+                        if (turnBled) {
+                            truncatePartsAfter(i);
+                            break;
+                        }
+                        continue;
+                    }
                     if (part.thought === true) {
                         // Cross-channel ordering: release any held safe
                         // unsigned bytes before the thought deltas.
@@ -1092,8 +1122,10 @@ export function createGoogleAdapter(
                         const fed = bleed.feed(dres.emit);
                         if (fed.bled) turnBled = true;
                         clean = tagFilter.push(fed.emit);
+                        // KDD #10 / #1960: only unsigned prose parts may ever be
+                        // recorded in lastUnsignedIdx (signed parts are immutable).
+                        lastUnsignedIdx = i;
                     }
-                    lastUnsignedIdx = i;
                     if (clean !== part.text) {
                         editedParts ??= [...parts];
                         editedParts[i] = { ...part, text: clean };
@@ -1111,12 +1143,12 @@ export function createGoogleAdapter(
                     rawCallChunks.push({ json: storedParsed === parsed ? json : JSON.stringify(storedParsed), parsed: storedParsed, callIndexes });
                 } else if ((!hasCallPart || degradationTripped) && nonCallPartsOf(storedParsed).length > 0) {
                     if (partEvents.length === 0 && standaloneSigParts(parsed).length > 0) {
+                        // Safe degradation bytes were already drained non-destructively
+                        // inside the parts loop above; never call flushDegradation()
+                        // mid-stream here or it would reset nlCount/tagBuf/fence state.
                         if (!degradationTripped && !turnBled) {
-                            yield* flushDegradation();
-                            if (!degradationTripped && !turnBled) {
-                                yield* flushBleed();
-                                yield* flushFilter();
-                            }
+                            yield* flushBleed();
+                            yield* flushFilter();
                         }
                         if (degradationTripped || turnBled) break;
                     }

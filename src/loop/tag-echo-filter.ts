@@ -1360,7 +1360,12 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                         if (swallowReleases && REFS_ONLY.test(inner)) {
                             if (swallowStartedAtLineStart) pendingEatNl = "want_nl";
                         } else {
-                            lineStartForPair = false;
+                            // Attested non-releasing imitations (wrapped odd-quote,
+                            // tool-typed pair, BROKEN_ATTRS) are stripped whole
+                            // before PAIRED in batch stripPass without consuming a
+                            // newline and while preserving line-start status for
+                            // any following pair.
+                            lineStartForPair = swallowStartedAtLineStart;
                         }
                     } else {
                         // #4169: the body is released as prose, but its own
@@ -1433,11 +1438,12 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                         continue;
                     }
                     // The span is an attested imitation's payload: discard it and
-                    // keep swallowing, so no part of it reaches the client.
+                    // keep swallowing, so no part of it reaches the client. Keep
+                    // swallowStartedAtLineStart so closing later still matches
+                    // batch wrappedSpan / TOOL_TYPED_PAIR line-start behavior.
                     swallowed = "";
                     dropSwallowSpan(combined);
                     lineStartForPair = false;
-                    swallowStartedAtLineStart = false;
                     return out;
                 }
                 swallowed = combined;
@@ -1499,9 +1505,10 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                 // settled dead unit out of the prose before it, and kill any
                 // settle held pending a tail that just completed into it
                 // (#4164).
+                const brokenAtLineStart = isLineStartAt(buf, broken.index);
                 appendOut(stripDeadRefCloses(buf.slice(0, broken.index)));
                 lineStartForPair = false;
-                swallowStartedAtLineStart = false;
+                swallowStartedAtLineStart = brokenAtLineStart;
                 buf = buf.slice(broken.index + broken[0].length);
                 swallowUntilClose = true;
                 swallowLimit = IMITATION_SWALLOW_CAP;
@@ -1647,7 +1654,17 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
             } else {
                 drop(m[0]);
                 if (m === p) {
-                    if (REFS_ONLY.test(p[1] ?? "") && matchAtLineStart) pendingEatNl = "want_nl";
+                    // Match batch stripPass ordering: wrapped odd-quote and
+                    // tool-typed pairs die whole BEFORE PAIRED without eating
+                    // a newline, while preserving line-start for a sibling pair.
+                    const openEnd = p[0].indexOf(">");
+                    const openTag = openEnd >= 0 ? p[0].slice(0, openEnd + 1) : p[0];
+                    const hasAttrs = OPEN_WITH_ATTRS.test(openTag);
+                    const wrappedOpen = hasAttrs && ((openTag.match(/"/g) ?? []).length & 1) === 1;
+                    const toolTypedOpen = hasAttrs && TOOL_TYPE_ATTR_RE.test(openTag);
+                    if (!wrappedOpen && !toolTypedOpen && REFS_ONLY.test(p[1] ?? "") && matchAtLineStart) {
+                        pendingEatNl = "want_nl";
+                    }
                 } else {
                     lineStartForPair = false;
                 }
