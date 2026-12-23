@@ -162,7 +162,15 @@ interface JudgeState {
     suppressTrigger: boolean;
 }
 
-function makeProofTrigger(threshold: number, minTurns: number): { calls: () => number; should: (body: string, turn: number) => boolean; args: (refs: string[]) => string } {
+function makeProofTrigger(threshold: number, minTurns: number, wire?: Wire): { calls: () => number; should: (body: string, turn: number) => boolean; args: (refs: string[]) => string } {
+    // Fix 2 user-text-only: on the Google wire only user turns carry acp ref
+    // tags (model turns are untagged), so ref ids are halved for the same
+    // logical history. Fold at 6 user refs (≈12 messages) keeping the fold
+    // cadence and the ref window shifted/tail-trimmed to match.
+    const googleWire = wire === "google";
+    const minRefs = googleWire ? 6 : 12;
+    const startIdx = googleWire ? 1 : 2;
+    const tailKeep = googleWire ? 3 : 6;
     let lastDemandBytes = Infinity;
     let sinceDemand = 99;
     let calls = 0;
@@ -173,7 +181,7 @@ function makeProofTrigger(threshold: number, minTurns: number): { calls: () => n
             const bytes = Buffer.byteLength(body);
             const refs = parseRefIds(body);
             const noShrinkAfterDemand = sinceDemand <= 2 && bytes >= lastDemandBytes * 0.9;
-            if (bytes > threshold && refs.length >= 12 && !noShrinkAfterDemand) {
+            if (bytes > threshold && refs.length >= minRefs && !noShrinkAfterDemand) {
                 lastDemandBytes = bytes;
                 sinceDemand = 0;
                 calls++;
@@ -183,8 +191,8 @@ function makeProofTrigger(threshold: number, minTurns: number): { calls: () => n
             return false;
         },
         args(refs: string[]): string {
-            const start = refs[2]!;
-            const end = refs[refs.length - 6]!;
+            const start = refs[startIdx]!;
+            const end = refs[refs.length - tailKeep]!;
             return JSON.stringify({
                 content: [{
                     startId: start,
@@ -663,7 +671,7 @@ async function driveIdentity(wire: Wire, sessionId: string, ctx: number, variant
     const hist: Item[] = [];
     const ops = makeOps(wire, hist, variant);
     const bodies: string[] = [];
-    const trigger = makeProofTrigger(THRESHOLD, MIN_FOLD_T);
+    const trigger = makeProofTrigger(THRESHOLD, MIN_FOLD_T, wire);
     const state: JudgeState = { wire, bodies, turn: 0, suppressTrigger: false };
     let upstream: http.Server | undefined;
     let proxy: http.Server | undefined;

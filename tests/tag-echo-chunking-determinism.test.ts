@@ -105,6 +105,34 @@ const CORPUS: Array<{ name: string; text: string }> = [
     { name: "dead unit prose follow #4164", text: " m1234\x3c/ap\x3cdiv\x3emore" },
     { name: "dead unit dangling lt #4164", text: " m1234\x3c/ap\x3c" },
     { name: "dead unit non-acplike close #4164", text: " m1234\x3c/ap\x3c/div\x3e" },
+    // Fix 1A: line-start ref-only PAIRED / DEGEN_PAIR drop + one trailing
+    // \r?\n (LF, CRLF, split CR/LF, extra newline preserved, mid-line kept,
+    // empty body, self-close + paired, LONE_OPEN swallow, #1720 prose body).
+    { name: "Fix 1A line-start pair LF", text: "\x3cacp tokens=\"2\" type=\"text\"\x3em00123\x3c/acp\x3e\nHello." },
+    { name: "Fix 1A line-start pair CRLF", text: "\x3cacp tokens=\"2\" type=\"text\"\x3em00123\x3c/acp\x3e\r\nHello." },
+    { name: "Fix 1A line-start pair extra newline", text: "\x3cacp tokens=\"2\" type=\"text\"\x3em00123\x3c/acp\x3e\n\nHello." },
+    { name: "Fix 1A line-start pair trailing CR", text: "\x3cacp tokens=\"2\" type=\"text\"\x3em00123\x3c/acp\x3e\rHello." },
+    { name: "Fix 1A line-start pair CR only EOF", text: "\x3cacp tokens=\"2\" type=\"text\"\x3em00123\x3c/acp\x3e\r" },
+    { name: "Fix 1A line-start pair two pairs", text: "\x3cacp tokens=\"2\" type=\"text\"\x3em00123\x3c/acp\x3e\n\x3cacp tokens=\"3\" type=\"text\"\x3em00124\x3c/acp\x3e\r\nHello." },
+    { name: "Fix 1A mid-line pair", text: "before \x3cacp tokens=\"2\" type=\"text\"\x3em00123\x3c/acp\x3e\nafter" },
+    { name: "Fix 1A empty body pair", text: "\x3cacp tokens=\"2\" type=\"text\"\x3e\x3c/acp\x3e\nHello." },
+    { name: "Fix 1A self close + paired", text: "\x3cacp tokens=\"2\" type=\"text\"/\x3e\n\x3cacp tokens=\"3\" type=\"text\"\x3em00123\x3c/acp\x3e\nHello." },
+    { name: "Fix 1A degen pair LF", text: "\x3cacp tokens=\"2\" type=\"text\"\x3em00123\x3c/div\x3e\nHello." },
+    { name: "Fix 1A bare open degen CRLF", text: "\x3cacp\x3em00123\x3c/div\x3e\r\nHello." },
+    { name: "Fix 1A wrapped prose body", text: "\x3cacp tokens=\"2\" type=\"text\"\x3e\nbody prose\n\x3c/acp\x3e\nnext." },
+    // Fix 1A v4: B-C3 line-start tracking across drops and A-M1 split
+    // empty-body pair (chunk-boundary determinism + batch parity).
+    { name: "Fix 1A v4 B-C3 self-close then pair", text: "A\n\x3cacp tokens=\"2\" type=\"text\"/\x3e\x3cacp tokens=\"2\" type=\"text\"\x3em00001\x3c/acp\x3e\nHello" },
+    { name: "Fix 1A v4 B-C3 orphan close then pair", text: "A\n\x3c/acp\x3e\x3cacp tokens=\"2\" type=\"text\"\x3em00001\x3c/acp\x3e\nHello" },
+    { name: "Fix 1A v4 A-M1 empty body pair then pair", text: "\x3cacp tokens=\"2\" type=\"text\"\x3e\x3c/acp\x3e\x3cacp tokens=\"2\" type=\"text\"\x3em00001\x3c/acp\x3e\nhello" },
+    { name: "Fix 1A v4 A-N2 whitespace body pair then pair", text: "A\n\x3cacp tokens=\"2\" type=\"text\"\x3e   \x3c/acp\x3e\x3cacp tokens=\"2\" type=\"text\"\x3em00001\x3c/acp\x3e\nHello" },
+    // Fix 1A R1: tool-typed, odd-quote wrapped, and broken-attrs spans must
+    // match batch stripPass across whole-buffer and split-chunk streaming.
+    { name: "Fix 1A R1 tool-typed ref-only pair", text: "\x3cacp tokens=\"2.1K\" type=\"tool:bash\"\x3em00175\x3c/acp\x3e\nhello" },
+    { name: "Fix 1A R1 tool-typed ref pair then text pair", text: "\x3cacp tokens=\"1K\" type=\"tool:bash\"\x3em00001\x3c/acp\x3e\x3cacp tokens=\"1K\" type=\"text\"\x3em00002\x3c/acp\x3e\nhello" },
+    { name: "Fix 1A R1 tool-typed empty pair then text pair", text: "A\n\x3cacp tokens=\"2\" type=\"tool:bash\"\x3e\x3c/acp\x3e\x3cacp tokens=\"2\" type=\"text\"\x3em00001\x3c/acp\x3e\nHello" },
+    { name: "Fix 1A R1 odd-quote wrapped ref-only pair", text: "\x3cacp tokens=\"1K\x3em00001\x3c/acp\x3e\nhello" },
+    { name: "Fix 1A R1 broken-attrs span then text pair", text: "A\n\x3cacp tokens=\"1\" text=\"x\x3ccall/\x3e\x3c/acp\x3e\x3cacp tokens=\"2\" type=\"text\"\x3em00001\x3c/acp\x3e\nHello" },
 ];
 
 test("tag-echo filter: chunk-boundary determinism (same input, any chunking, byte-identical output)", () => {
@@ -140,6 +168,47 @@ test("tag-echo filter: streaming result vs whole-text stripAcpTags (informationa
     }
     console.log(`streaming vs whole-text parity: ${same}/${CORPUS.length} identical`);
     for (const d of diffs) console.log(`  differs — ${d}`);
+});
+
+test("Fix 1A R1: tool-typed, wrapped, and broken-attrs spans match batch across single and split chunks", () => {
+    const cases: Array<{ name: string; input: string; expected: string; splitAt: number }> = [
+        {
+            name: "tool-typed ref-only pair keeps newline",
+            input: "\x3cacp tokens=\"2.1K\" type=\"tool:bash\"\x3em00175\x3c/acp\x3e\nhello",
+            expected: "\nhello",
+            splitAt: 36,
+        },
+        {
+            name: "tool-typed ref pair preserves line start for following text pair",
+            input: "\x3cacp tokens=\"1K\" type=\"tool:bash\"\x3em00001\x3c/acp\x3e\x3cacp tokens=\"1K\" type=\"text\"\x3em00002\x3c/acp\x3e\nhello",
+            expected: "hello",
+            splitAt: 34,
+        },
+        {
+            name: "tool-typed empty pair preserves line start for following text pair",
+            input: "A\n\x3cacp tokens=\"2\" type=\"tool:bash\"\x3e\x3c/acp\x3e\x3cacp tokens=\"2\" type=\"text\"\x3em00001\x3c/acp\x3e\nHello",
+            expected: "A\nHello",
+            splitAt: 35,
+        },
+        {
+            name: "odd-quote wrapped ref-only pair keeps newline",
+            input: "\x3cacp tokens=\"1K\x3em00001\x3c/acp\x3e\nhello",
+            expected: "\nhello",
+            splitAt: 16,
+        },
+        {
+            name: "broken-attrs span preserves line start for following text pair",
+            input: "A\n\x3cacp tokens=\"1\" text=\"x\x3ccall/\x3e\x3c/acp\x3e\x3cacp tokens=\"2\" type=\"text\"\x3em00001\x3c/acp\x3e\nHello",
+            expected: "A\nHello",
+            splitAt: 26,
+        },
+    ];
+    for (const tc of cases) {
+        assert.equal(stripAcpTags(tc.input), tc.expected, `${tc.name}: batch`);
+        assert.equal(runStream(tc.input, [tc.input.length]), tc.expected, `${tc.name}: single chunk`);
+        assert.equal(runStream(tc.input, [tc.splitAt, tc.input.length - tc.splitAt]), tc.expected, `${tc.name}: split chunk`);
+        assert.equal(runStream(tc.input, Array.from({ length: tc.input.length }, () => 1)), tc.expected, `${tc.name}: 1-char chunks`);
+    }
 });
 
 test("marker-line filter: chunk-boundary determinism", () => {

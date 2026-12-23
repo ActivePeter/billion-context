@@ -12,6 +12,10 @@ import type { PipelineNode, PipelineContext, NodeIO } from "./pipeline.js";
  *  - "text-only": tag only user/assistant text; leave tool-call args and
  *    tool-result content pristine (legacy proxy default — structured content
  *    must not be polluted)
+ *  - "user-text-only": tag only user text messages; leave assistant/model
+ *    text, tool-call args and tool-result content pristine (Google lane —
+ *    stops assistant tag injection that snowballs into echoed leading
+ *    newlines, while keeping user refs addressable for compress)
  *  - "text-plus-tool-result": tag user/assistant text AND tool-result
  *    content (current proxy default). Tool results are plain string content
  *    on every wire (openai `content`, google text part, anthropic
@@ -23,7 +27,7 @@ import type { PipelineNode, PipelineContext, NodeIO } from "./pipeline.js";
  *    can only see on its own calls.
  *  - "none": leave all text untouched (hosts that read the ref map directly)
  */
-export type RenderStrategy = "all" | "text-only" | "text-plus-tool-result" | "none";
+export type RenderStrategy = "all" | "text-only" | "user-text-only" | "text-plus-tool-result" | "none";
 
 /** Format token count: <1K raw, <10K "X.YK", >=10K "XK". */
 function formatTokens(tokens: number): string {
@@ -104,6 +108,15 @@ function renderMessage(
 
   // "none": host reads the ref map directly — never pollute text.
   if (strategy === "none") return message;
+
+  // user-text-only: tag user text messages only; assistant/model text,
+  // tool-call args and tool-result content stay pristine.
+  if (
+    strategy === "user-text-only" &&
+    (message.contentType !== "text" || message.role !== "user")
+  ) {
+    return message;
+  }
 
   // text-only: never tag structured tool content. Refs are still assigned.
   if (strategy === "text-only" && message.contentType !== "text") {

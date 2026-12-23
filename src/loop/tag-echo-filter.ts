@@ -473,6 +473,31 @@ function laterChannelAttested(text: string): boolean {
         || headBlockCut(text) >= 0;
 }
 
+/** Fix 1A: strip paired/degen-pair tags, and when one sits at line start
+ *  (nothing but removed tags before it on the line) ALSO consume at most ONE
+ *  immediately following `\r?\n`. Only ref-only PAIRED bodies qualify when
+ *  `requireRefsOnlyBody` is set; an empty body or prose-wearing pair never
+ *  eats the newline. Batch twin of the streaming `pendingEatNl` state. */
+function stripLineStartPairs(text: string, re: RegExp, requireRefsOnlyBody: boolean): string {
+    const g = new RegExp(re.source, re.flags.includes("g") ? re.flags : re.flags + "g");
+    let out = "";
+    let last = 0;
+    let m: RegExpExecArray | null;
+    while ((m = g.exec(text)) !== null) {
+        out += text.slice(last, m.index);
+        let end = m.index + m[0].length;
+        const atLineStart = out.length === 0 || out[out.length - 1] === "\n";
+        if (atLineStart && (!requireRefsOnlyBody || REFS_ONLY.test(m[1] ?? ""))) {
+            if (text[end] === "\r" && text[end + 1] === "\n") end += 2;
+            else if (text[end] === "\n") end += 1;
+            g.lastIndex = end;
+        }
+        last = end;
+    }
+    out += text.slice(last);
+    return out;
+}
+
 /** One application of the full channel pipeline over one field. `attested`
  *  carries the input-side evidence computed once on the ORIGINAL text
  *  (#4106); `out !== text` adds this pass's own earlier-channel removals as
@@ -514,7 +539,7 @@ function stripPass(text: string, dropToolCallEmission: boolean, requestText: str
         out = out.slice(0, open.index);
         break;
     }
-    out = out.replace(new RegExp(PAIRED.source, "g"), "");
+    out = stripLineStartPairs(out, PAIRED, true);
     // #2023: a refs run sitting directly against an UNMATCHED close is residue
     // (its open was consumed elsewhere or never came) and goes with the close.
     // A close inside any pair — even a prose-wearing one — belongs to that
@@ -530,9 +555,9 @@ function stripPass(text: string, dropToolCallEmission: boolean, requestText: str
             out = out.slice(0, pre.length - rm[0].length) + out.slice(sp.end);
         }
     }
+    out = stripLineStartPairs(out, PAIRED, true);
+    out = stripLineStartPairs(out, DEGEN_PAIR, false);
     out = out
-        .replace(new RegExp(PAIRED.source, "g"), "")
-        .replace(DEGEN_PAIR, "")
         .replace(new RegExp(SELF_CLOSE.source, "g"), "")
         .replace(new RegExp(LONE_OPEN.source, "g"), "")
         .replace(new RegExp(MANGLED_OPEN.source, "g"), "")
@@ -1090,6 +1115,28 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
      *  attribute list). Only bare opens may be prose wearing a tag (#1881);
      *  an attrs-bearing open's tail is tag content even when never closed. */
     let swallowBareOpen = false;
+    /** Fix 1A: whether the next byte is at line start for paired/degen-pair
+     *  newline eating (mirrors stripPass's `out.length === 0 ||
+     *  out[out.length - 1] === "\n"` across chunk boundaries). Only
+     *  PAIRED ref-only / DEGEN_PAIR drops preserve it; every other drop sets
+     *  it false, matching stripPass pass ordering. */
+    let lineStartForPair = true;
+    /** Whether the live swallow session began at line start (so its
+     *  eventual paired/degen-pair resolution may eat one following newline). */
+    let swallowStartedAtLineStart = false;
+    /** Fix 1A: pending single-newline consumption after a line-start paired/
+     *  degen-pair drop. Three states because `\r\n` may split across chunks:
+     *  want_nl waits for the first byte; saw_cr holds a consumed `\r` until
+     *  the next byte proves `\n` (eaten) or not (the `\r` is emitted). */
+    let pendingEatNl: "none" | "want_nl" | "saw_cr" = "none";
+    const isLineStartAt = (buf: string, idx: number): boolean => {
+        if (idx > 0) return buf[idx - 1] === "\n";
+        // idx === 0: trust lineStartForPair (kept exact by appendOut + every
+        // drop site); NEVER look back at out[out.length - 1] — out may contain
+        // bytes emitted earlier in this same buffer whose tail no longer
+        // reflects a drop that happened after them (B-C3).
+        return lineStartForPair;
+    };
     let droppedAny = false;
     let notified = false;
     let inputChars = 0;
@@ -1163,6 +1210,7 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
             out += s.slice(last, mm.index);
             last = mm.index + mm[0].length;
             drop(mm[0]);
+            lineStartForPair = false;
         }
         return out + s.slice(last);
     };
@@ -1185,7 +1233,39 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
         let buf = preHeld + input;
         preHeld = "";
         let out = "";
+        // v4 B-C3: every visible append to out immediately updates
+        // lineStartForPair so it stays exact across chunk boundaries and
+        // tcHold; no post-hoc tail overwrites in push()/flush().
+        const appendOut = (s: string): void => {
+            if (s.length === 0) return;
+            out += s;
+            lineStartForPair = s[s.length - 1] === "\n";
+        };
         for (;;) {
+            if (!swallowUntilClose && pendingEatNl !== "none" && buf.length > 0) {
+                if (pendingEatNl === "want_nl") {
+                    if (buf[0] === "\n") {
+                        buf = buf.slice(1);
+                        pendingEatNl = "none";
+                        continue;
+                    }
+                    if (buf[0] === "\r") {
+                        buf = buf.slice(1);
+                        pendingEatNl = "saw_cr";
+                        continue;
+                    }
+                    pendingEatNl = "none";
+                } else {
+                    // saw_cr: the previous byte was the \r of a split \r\n.
+                    if (buf[0] === "\n") {
+                        buf = buf.slice(1);
+                        pendingEatNl = "none";
+                        continue;
+                    }
+                    appendOut("\r");
+                    pendingEatNl = "none";
+                }
+            }
             if (swallowUntilClose) {
                 const combined = swallowed + buf;
                 // #2190/#4107: a completed degenerate unit at the payload
@@ -1213,6 +1293,8 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                         swallowed = "";
                         swallowUntilClose = false;
                         buf = combined.slice(dspan.end);
+                        if (swallowStartedAtLineStart) pendingEatNl = "want_nl";
+                        swallowStartedAtLineStart = false;
                         continue;
                     }
                 }
@@ -1239,10 +1321,12 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                         const d = degenCloseAfterRef(combined);
                         const term = span !== null ? span.start : d !== null ? d.start : -1;
                         if (term === -1 || o.index < term) {
-                            out += stripDeadRefCloses(combined.slice(0, o.index), true);
+                            appendOut(stripDeadRefCloses(combined.slice(0, o.index), true));
                             dropSwallowSpan(o[0]);
+                            lineStartForPair = false;
                             swallowed = "";
                             swallowUntilClose = false;
+                            swallowStartedAtLineStart = false;
                             buf = combined.slice(o.index);
                             continue;
                         }
@@ -1255,9 +1339,34 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                     // An attested imitation (swallowReleases=false) discards
                     // whatever the body is.
                     const inner = combined.slice(0, span.start);
+                    if (/^\s*$/.test(inner) && swallowReleases) {
+                        // v4 A-M1/A-N2: cross-chunk whitespace-only (or empty)
+                        // acp pair is a clean paired tag with no ref body. Drop
+                        // the whole pair and keep the line-start state from when
+                        // the swallow began (batch PAIRED on an empty/whitespace
+                        // body is not ref-only: it neither eats a newline nor
+                        // clears line start).
+                        dropSwallowSpan(combined.slice(0, span.end));
+                        buf = combined.slice(span.end);
+                        lineStartForPair = swallowStartedAtLineStart;
+                        swallowed = "";
+                        swallowUntilClose = false;
+                        swallowStartedAtLineStart = false;
+                        continue;
+                    }
                     if (REFS_ONLY.test(inner) || !swallowReleases) {
                         dropSwallowSpan(combined.slice(0, span.end));
                         buf = combined.slice(span.end);
+                        if (swallowReleases && REFS_ONLY.test(inner)) {
+                            if (swallowStartedAtLineStart) pendingEatNl = "want_nl";
+                        } else {
+                            // Attested non-releasing imitations (wrapped odd-quote,
+                            // tool-typed pair, BROKEN_ATTRS) are stripped whole
+                            // before PAIRED in batch stripPass without consuming a
+                            // newline and while preserving line-start status for
+                            // any following pair.
+                            lineStartForPair = swallowStartedAtLineStart;
+                        }
                     } else {
                         // #4169: the body is released as prose, but its own
                         // tag-shaped echoes take the SAME verdicts as any other
@@ -1272,16 +1381,18 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                         // the close for content that arrived before it.
                         const t = TRUNC_OPEN.exec(inner);
                         if (t !== null) {
-                            out += stripDeadRefCloses(inner.slice(0, t.index));
+                            appendOut(stripDeadRefCloses(inner.slice(0, t.index)));
                             dropSwallowSpan(combined.slice(t.index, span.end), false, true);
                             buf = combined.slice(span.end);
                         } else {
                             dropSwallowSpan(combined.slice(span.start, span.end), false, true);
                             buf = inner + combined.slice(span.end);
                         }
+                        lineStartForPair = false;
                     }
                     swallowed = "";
                     swallowUntilClose = false;
+                    swallowStartedAtLineStart = false;
                     continue;
                 }
                 if (combined.length > swallowLimit) {
@@ -1310,10 +1421,14 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                             swallowed = "";
                             swallowReleases = false;
                             dropSwallowSpan(combined);
+                            lineStartForPair = false;
+                            swallowStartedAtLineStart = false;
                             return out;
                         }
                         swallowed = "";
                         swallowUntilClose = false;
+                        lineStartForPair = false;
+                        swallowStartedAtLineStart = false;
                         buf = combined;
                         // #644: the over-budget tail is content, not the tag's
                         // interior — un-arm any pending verdict so the released
@@ -1323,9 +1438,12 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                         continue;
                     }
                     // The span is an attested imitation's payload: discard it and
-                    // keep swallowing, so no part of it reaches the client.
+                    // keep swallowing, so no part of it reaches the client. Keep
+                    // swallowStartedAtLineStart so closing later still matches
+                    // batch wrappedSpan / TOOL_TYPED_PAIR line-start behavior.
                     swallowed = "";
                     dropSwallowSpan(combined);
+                    lineStartForPair = false;
                     return out;
                 }
                 swallowed = combined;
@@ -1387,7 +1505,10 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                 // settled dead unit out of the prose before it, and kill any
                 // settle held pending a tail that just completed into it
                 // (#4164).
-                out += stripDeadRefCloses(buf.slice(0, broken.index));
+                const brokenAtLineStart = isLineStartAt(buf, broken.index);
+                appendOut(stripDeadRefCloses(buf.slice(0, broken.index)));
+                lineStartForPair = false;
+                swallowStartedAtLineStart = brokenAtLineStart;
                 buf = buf.slice(broken.index + broken[0].length);
                 swallowUntilClose = true;
                 swallowLimit = IMITATION_SWALLOW_CAP;
@@ -1432,23 +1553,24 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                         held = t[0];
                         if (definite) {
                             preHeld = "";
-                            out += stripDeadRefCloses(rawPre, true);
+                            appendOut(stripDeadRefCloses(rawPre, true));
                         } else {
                             preHeld = deadUnitIn(rawPre) ? rawPre : "";
-                            if (preHeld === "") out += rawPre;
+                            if (preHeld === "") appendOut(rawPre);
                         }
                     } else if (definite) {
                         drop(t[0]);
+                        lineStartForPair = false;
                         // The dropped tail IS this response's attestation even
                         // though its drop was only just recorded — force the
                         // gate or a settled unit ahead of it leaks raw.
                         preHeld = "";
-                        out += stripDeadRefCloses(rawPre, true);
+                        appendOut(stripDeadRefCloses(rawPre, true));
                     } else {
                         // Same release-as-prose semantics as the short path:
                         // a settled dead unit dies when an echo is attested.
                         preHeld = "";
-                        out += stripDeadRefCloses(buf);
+                        appendOut(stripDeadRefCloses(buf));
                     }
                 } else {
                     // #2862: release as prose, minus any dead ref-close unit
@@ -1458,7 +1580,7 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                     const rel = stripDeadRefCloses(buf);
                     const resolved = rel;
                     if (onResidueWarn && containsEchoResidue(resolved)) onResidueWarn(resolved);
-                    out += resolved;
+                    appendOut(resolved);
                 }
                 break;
             }
@@ -1466,7 +1588,8 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
             // though its drop has not been recorded yet — force the gate for
             // the prose released ahead of it, and kill any settle held pending
             // the tail that just completed into this tag (#4164).
-            out += stripDeadRefCloses(buf.slice(0, m.index), true);
+            const matchAtLineStart = isLineStartAt(buf, m.index);
+            appendOut(stripDeadRefCloses(buf.slice(0, m.index), true));
             buf = buf.slice(m.index + m[0].length);
             // A PAIRED match is by definition a complete open+content+close
             // span — only a LONE_OPEN leaves the stream mid-tag and needs to
@@ -1495,11 +1618,13 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                         recordDrop(m[0]);
                         drop(buf.slice(0, dspan.end));
                         buf = buf.slice(dspan.end);
+                        if (matchAtLineStart) pendingEatNl = "want_nl";
                         continue;
                     }
                 }
                 if (bare && (PAIRED.exec(buf) !== null || LONE_OPEN.exec(buf) !== null)) {
                     drop(m[0]);
+                    lineStartForPair = false;
                     continue;
                 }
                 swallowSessionCounted = false;
@@ -1524,9 +1649,25 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                 swallowLimit = wrapped || toolTyped ? IMITATION_SWALLOW_CAP : SWALLOW_CAP;
                 swallowReleases = !wrapped && !toolTyped;
                 swallowBareOpen = bare;
+                swallowStartedAtLineStart = matchAtLineStart;
                 swallowed = "";
             } else {
                 drop(m[0]);
+                if (m === p) {
+                    // Match batch stripPass ordering: wrapped odd-quote and
+                    // tool-typed pairs die whole BEFORE PAIRED without eating
+                    // a newline, while preserving line-start for a sibling pair.
+                    const openEnd = p[0].indexOf(">");
+                    const openTag = openEnd >= 0 ? p[0].slice(0, openEnd + 1) : p[0];
+                    const hasAttrs = OPEN_WITH_ATTRS.test(openTag);
+                    const wrappedOpen = hasAttrs && ((openTag.match(/"/g) ?? []).length & 1) === 1;
+                    const toolTypedOpen = hasAttrs && TOOL_TYPE_ATTR_RE.test(openTag);
+                    if (!wrappedOpen && !toolTypedOpen && REFS_ONLY.test(p[1] ?? "") && matchAtLineStart) {
+                        pendingEatNl = "want_nl";
+                    }
+                } else {
+                    lineStartForPair = false;
+                }
             }
         }
         return out;
@@ -1706,6 +1847,13 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                 drop(result.slice(cut.index), true);
                 result = result.slice(0, cut.index);
             }
+            if (pendingEatNl === "saw_cr") {
+                // The stream ended on a trailing \r held as a possible \r\n:
+                // it is real content, so emit it.
+                result += "\r";
+                lineStartForPair = false;
+            }
+            pendingEatNl = "none";
             // #4164: EOF resolves any still-held settle as prose — no tag ever
             // completed to attest it, so the units survive (#1760), in input
             // order ahead of the settled tail. preOut (tcHold path) precedes
@@ -1720,7 +1868,7 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
             return droppedAny;
         },
         pending(): boolean {
-            return held.length > 0 || preHeld.length > 0 || swallowUntilClose;
+            return held.length > 0 || preHeld.length > 0 || swallowUntilClose || pendingEatNl === "saw_cr";
         },
         stats(): TagEchoFilterStats {
             return { inputChars, outputChars, dropped: droppedAny, dropCount };

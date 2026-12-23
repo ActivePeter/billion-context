@@ -100,3 +100,44 @@ test("processTurn renderTags=text-plus-tool-result tags tool results end-to-end"
   assert.ok(byId.get("r1")!.text!.startsWith(TAG_OPEN), "tool result tagged through the full pipeline");
   assert.equal(byId.get("c1")!.text, '{"command":"probe M512"}', "tool-call args pristine through the full pipeline");
 });
+
+test("user-text-only tags user text only; assistant/model and tool content stay pristine", () => {
+  const state = stateWithRefs(MESSAGES);
+  const rendered = renderVisibleRefs(MESSAGES, state, (t) => Math.ceil(t.length / 4), "user-text-only");
+  const [u1, c1, r1, a1] = rendered;
+  assert.ok(u1!.text!.startsWith(TAG_OPEN), "user text tagged");
+  assert.ok(u1!.text!.includes("run the probe"), "user text survives after the tag");
+  assert.equal(c1!.text, '{"command":"probe M512"}', "tool-call args pristine");
+  assert.equal(r1!.text, "M512 OK", "tool-result pristine");
+  assert.equal(a1!.text, "512 is fine.", "assistant text untagged");
+  // Refs are assigned unconditionally: the compress ref map still covers all
+  // four messages even though only the user message is tagged.
+  assert.equal(
+    Object.keys(state.messageRefs.byRef).length,
+    4,
+    "ref map covers every message regardless of render strategy",
+  );
+  const once = rendered;
+  const twice = renderVisibleRefs(once, state, (t) => Math.ceil(t.length / 4), "user-text-only");
+  for (let i = 0; i < twice.length; i++) {
+    assert.equal(twice[i]!.text, once[i]!.text, `${MESSAGES[i]!.id} byte-stable across re-render`);
+  }
+});
+
+test("processTurn renderTags=user-text-only tags user text end-to-end, not assistant text", () => {
+  const core = createCore();
+  const state = createInitialState();
+  const config = defaultConfig(100000);
+  const turn = core.processTurn({
+    messages: MESSAGES,
+    state,
+    config,
+    tokenCount: 100,
+    renderTags: "user-text-only",
+  });
+  const byId = new Map(turn.messages.map((m) => [m.id, m]));
+  assert.ok(byId.get("u1")!.text!.startsWith(TAG_OPEN), "user text tagged through the full pipeline");
+  assert.equal(byId.get("a1")!.text, "512 is fine.", "assistant text untouched through the full pipeline");
+  assert.equal(byId.get("c1")!.text, '{"command":"probe M512"}', "tool-call args pristine through the full pipeline");
+  assert.equal(byId.get("r1")!.text, "M512 OK", "tool result pristine through the full pipeline");
+});

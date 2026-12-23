@@ -10,6 +10,7 @@ import { startServer } from "../src/server.ts";
 import { loadRoutes, type ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
+import { listSessions } from "../src/session.ts";
 
 // #2483: the effective render strategy had two consistency holes:
 //   (a) the processTurn diag line hardcoded renderTags=text-only even when
@@ -221,7 +222,7 @@ test("#2483 openai lane renderNone: assistant text byte-identical, no NEVER-echo
     }
 });
 
-test("#2483 google lane default: model text is tagged (behavior unchanged)", async () => {
+test("#2483 google lane default: user text is tagged, model text is not (user-text-only)", async () => {
     const seen: Array<Record<string, unknown>> = [];
     const upstream = await upstreamServer((_path, body) => seen.push(body as Record<string, unknown>));
     const harness = await startProxy(upstream, false);
@@ -233,10 +234,28 @@ test("#2483 google lane default: model text is tagged (behavior unchanged)", asy
         });
         assert.equal(res.status, 200);
         assert.equal(seen.length, 1);
+        const contents = seen[0]!.contents as GContent[] | undefined;
+        assert.ok(Array.isArray(contents), "forwarded body carries contents");
+        const userTexts = contents
+            .filter((c) => c.role === "user")
+            .map((c) => (c.parts ?? []).map((p) => p.text ?? "").join(""));
+        assert.equal(userTexts.length, 2, "both user turns reach the upstream");
+        for (const u of userTexts) {
+            assert.ok(u.startsWith("<acp tokens="), `user text is tagged, got: ${JSON.stringify(u.slice(0, 48))}`);
+        }
+        assert.ok(userTexts[0]!.includes("hello") && userTexts[1]!.includes("what did we say?"), "user text survives after the tag");
         const t = googleModelText(seen[0]!);
-        assert.ok(t.startsWith("<acp tokens="), `default strategy tags model text, got: ${JSON.stringify(t.slice(0, 40))}`);
-        assert.ok(t.includes("hi there"), "original text survives after the tag");
+        assert.equal(t, "hi there", "user-text-only leaves model text untagged");
         assert.ok(googleSystemText(seen[0]!).includes("NEVER echo"), "tags-only prohibition rides along by default");
+        const session = listSessions().find((s) => s.meta.protocol === "google");
+        assert.ok(session, "a google session exists");
+        const byRef = session.state.messageRefs.byRef;
+        assert.equal(Object.keys(byRef).length, 3, "compress ref map still covers user + model + user");
+        const taggedRefs = userTexts.flatMap((u) =>
+            [...u.matchAll(/<acp [^>]*>(m\d+)<\/acp>/g)].map((m) => m[1]!),
+        );
+        assert.equal(taggedRefs.length, 2, "one ref tag per user turn");
+        for (const ref of taggedRefs) assert.ok(ref in byRef, `tagged user ref ${ref} is in the compress ref map`);
     } finally {
         await harness.stop();
         harness.cleanup();

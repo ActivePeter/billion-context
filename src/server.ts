@@ -2994,6 +2994,7 @@ export function diagTagSummary(messages: CoreMessage[], sessionId: string, strat
     }
     const expectNote =
         strategy === "text-only" ? "should be 0 tool tagged"
+        : strategy === "user-text-only" ? "should be 0 assistant and 0 tool tagged"
         : strategy === "text-plus-tool-result" ? "tool-tagged = tool-result count (tool-call must stay 0)"
         : "";
     return `[${sessionId}] processTurn: ${messages.length} msgs, renderTags=${strategy}, ${textTagged} text tagged, ${toolTagged} tool tagged${expectNote ? ` (${expectNote})` : ""}`;

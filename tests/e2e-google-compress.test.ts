@@ -181,7 +181,11 @@ function startMockGemini(state: RelayState, threshold: number | null = null): ht
             const refIds = parseRefIds(body);
             state.sinceDemand++;
             const noShrinkAfterDemand = state.sinceDemand <= 2 && contentBytes >= state.lastDemandBytes * 0.9;
-            const shouldCompress = contentBytes > trigger && refIds.length >= 12 && !noShrinkAfterDemand;
+            // Fix 2: the Google lane renders user-text-only, so only user turns
+            // carry an acp tag (model turns are untagged). 6 user refs correspond
+            // to ~12 messages, keeping the original compress cadence and the
+            // 8-turn plugin coverage.
+            const shouldCompress = contentBytes > trigger && refIds.length >= 6 && !noShrinkAfterDemand;
             if (shouldCompress) {
                 state.lastDemandBytes = contentBytes;
                 state.sinceDemand = 0;
